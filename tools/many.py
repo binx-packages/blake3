@@ -67,8 +67,9 @@ CHUNKS = '''/*
       `wide` is for, which is always 0.
     - `& 127` says that there are few lanes, so that no place in the data is
       calculated with an overflow.
-    - The checks are on (`@checked`), also in a program built without them: LLVM
-      learns from them where the data ends, and without that it gives up.
+    - The checks are on. LLVM learns from them where the data ends, and without
+      that it gives up. `@checked` asks for them in a program built with
+      `--unchecked` too, which BinX doesn't obey yet in a loop like this one.
 */
 ''' + SMALL + '''
 /*
