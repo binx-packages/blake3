@@ -13,26 +13,13 @@
   lists of files in lists.
 */
 
-import core.one.{CHUNK_END, ROOT, START, chunk}
-import core.tree.{CHUNK}
-
 export hashing.sum.{Hash, from_bytes, from_hex}
-export hashing.hasher.{Hasher, hasher, key_hasher, keyed_hasher}
+export hashing.hasher.{Hasher, derive_key, hash, hasher, key_hasher, keyed_hash, keyed_hasher}
 export hashing.secret.{Key, key, new_key}
 export hashing.output.{Output}
 export lists.lists.{Checked, Folder, Line, State, Style, all_same}
 
 // ================================================================ in one line
-
-// The BLAKE3 hash of this data.
-fn hash(data: Bytes) -> Hash {
-  if data.len() <= CHUNK {
-    return sum.hash_of(chunk(data, 0, data.len(), START, 0, 0, CHUNK_END | ROOT).to_bytes())
-  }
-  var h = hasher()
-  h.add(data)
-  h.hash()
-}
 
 // The hash of a text: of its bytes in UTF-8.
 fn hash_text(text: String) -> Hash {
@@ -44,26 +31,4 @@ fn hash_file(path: String) -> Hash! {
   var h = hasher()
   h.add_file(path)
   h.hash()
-}
-
-/*
-  A hash that only somebody with the key can make: proof that a message comes
-  from who knows the key, and that nobody changed it. Compare with `equals`.
-*/
-fn keyed_hash(with_key: Key, data: Bytes) -> Hash {
-  var h = keyed_hasher(with_key)
-  h.add(data)
-  h.hash()
-}
-
-/*
-  A key for one use, from a secret that is already hard to guess (another key,
-  never a password). `context` says what it's for, and has to be written in the
-  program: "montreal-cafe 2026-12-31 session cookies".
-*/
-@code(context)
-fn derive_key(context: String, material: Bytes) -> Key {
-  var h = key_hasher(context)
-  h.add(material)
-  secret.key_of(h.hash().bytes())
 }

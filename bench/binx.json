@@ -1,0 +1,9 @@
+{
+  "name": "blake3_bench",
+  "dependencies": {
+    "blake3": ".."
+  },
+  "permissions": {
+    "blake3": ["files"]
+  }
+}

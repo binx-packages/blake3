@@ -6,12 +6,12 @@
   32 bytes for each finished part of the tree, at most one for each level.
 */
 
-import core.one.{CONTEXT, KEYED, MATERIAL, ROOT, START, chunk}
-import core.tree.{CHUNK, GROUP, groups_of, node_of, pair_node, value}
+import core.one.{CONTEXT, KEYED, MATERIAL, START}
+import core.tree.{GROUP, groups_of, node_of, pair_node, root, value}
 import fs
 import hashing.cores.{Work, from_file, from_memory, how_many}
 import hashing.sum.{Hash, hash_of}
-import hashing.secret.{Key, words_of}
+import hashing.secret.{Key, key_of, words_of}
 import hashing.output.{Output, output_of}
 
 // How much of a file is read at a time.
@@ -92,10 +92,8 @@ type Hasher {
 
   // The hash of all the data so far. More can be added after it.
   fn hash(self) -> Hash {
-    if self.groups == 0 and self.rest.len() <= CHUNK {
-      return hash_of(chunk(
-        self.rest.to_bytes(), 0, self.rest.len(), self.key, 0, self.flags, 2 | ROOT
-      ).to_bytes())
+    if self.groups == 0 {
+      return hash_of(root(self.rest.to_bytes(), self.key, self.flags))
     }
     hash_of(self.output().part(0, 32))
   }
@@ -185,6 +183,16 @@ type Hasher {
 
 // ================================================================ the three kinds
 
+// The hash of data that is there at once, which needs no hasher when it's small.
+private fn at_once(data: Bytes, key: List[Int], flags: Int) -> Bytes {
+  if data.len() <= GROUP {
+    return root(data, key, flags)
+  }
+  var h = Hasher(key, flags)
+  h.add(data)
+  h.hash().bytes()
+}
+
 // A hasher without a key.
 fn hasher() -> Hasher {
   Hasher(START, 0)
@@ -202,8 +210,31 @@ fn keyed_hasher(key: Key) -> Hasher {
 */
 @code(context)
 fn key_hasher(context: String) -> Hasher {
-  let data = context.to_bytes()
-  var h = Hasher(START, CONTEXT)
-  h.add(data)
-  Hasher(words_of(h.hash().bytes()), MATERIAL)
+  Hasher(words_of(at_once(context.to_bytes(), START, CONTEXT)), MATERIAL)
+}
+
+// ================================================================ in one line
+
+// The BLAKE3 hash of this data.
+fn hash(data: Bytes) -> Hash {
+  hash_of(at_once(data, START, 0))
+}
+
+/*
+  A hash that only somebody with the key can make: proof that a message comes
+  from who knows the key, and that nobody changed it. Compare with `equals`.
+*/
+fn keyed_hash(key: Key, data: Bytes) -> Hash {
+  hash_of(at_once(data, words_of(key.bytes()), KEYED))
+}
+
+/*
+  A key for one use, from a secret that is already hard to guess (another key,
+  never a password). `context` says what it's for, and has to be written in the
+  program: "montreal-cafe 2026-12-31 session cookies".
+*/
+@code(context)
+fn derive_key(context: String, material: Bytes) -> Key {
+  let words = words_of(at_once(context.to_bytes(), START, CONTEXT))
+  key_of(at_once(material, words, MATERIAL))
 }

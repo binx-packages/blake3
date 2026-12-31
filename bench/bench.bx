@@ -1,0 +1,115 @@
+/*
+  bench.bx: the package's speed, beside bench/c, bench/go and bench/rust, which
+  do the same work. Prints "name nanoseconds answer" for each line of the
+  README's table; bench/run.sh runs them in turns.
+
+    bench-binx FILE
+
+  "one" is one core, "half" what the package does by itself, "all" every core.
+*/
+
+import blake3
+import os
+import time
+
+// Bytes that look like chance, the same in all the programs.
+fn noise(n: Int) -> Bytes {
+  var out: List[Byte] = []
+  var x = 2026
+  for _ in 0..n {
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    out.push((x >> 56) & 255)
+  }
+  out.to_bytes()
+}
+
+// The time of a call: the middle one of five turns of 40 ms or more, so that one
+// wrong reading of the clock can't win.
+fn measure(name: String, f: fn() -> Int) {
+  var calls = 1
+  while true {
+    let t = time.now_ns()
+    for _ in 0..calls {
+      let _ = f()
+    }
+    if time.now_ns() - t >= 40_000_000 {
+      break
+    }
+    calls = calls * 2
+  }
+
+  var times: List[Float] = []
+  var answer = 0
+  for _ in 0..5 {
+    let t = time.now_ns()
+    for _ in 0..calls {
+      answer = f()
+    }
+    times.push((time.now_ns() - t).to_float() / calls.to_float())
+  }
+  times.sort()
+  print("{name} {times[2].fixed(2)} {answer}")
+}
+
+// The first 4 bytes of a hash, for the answers to be compared.
+fn first(bytes: Bytes) -> Int {
+  bytes.uint32_le(0)
+}
+
+fn hashed(data: Bytes, cores: Int) -> Int {
+  var h = blake3.hasher().on_cores(cores)
+  h.add(data)
+  first(h.hash().bytes())
+}
+
+fn hashed_file(path: String, cores: Int) -> Int {
+  var h = blake3.hasher().on_cores(cores)
+  h.add_file(path) catch e { panic(e.message) }
+  first(h.hash().bytes())
+}
+
+type Way {
+  name: String
+  cores: Int
+}
+
+fn main() {
+  let file = os.args()[0]
+  let all = noise(16_777_216)
+
+  // Small data, each time at another place.
+  for size in [64, 1024, 65_536] {
+    let data = all.slice(4096, 4096 + size)
+    measure("hash-{size}", fn() -> Int { first(blake3.hash(data).bytes()) })
+  }
+
+  let key = blake3.key(all.slice(0, 32)) catch e { panic(e.message) }
+  let message = all.slice(4096, 4160)
+  measure("keyed-64", fn() -> Int { first(blake3.keyed_hash(key, message).bytes()) })
+
+  // 1 MB that comes 100 bytes at a time.
+  var pieces: List[Bytes] = []
+  for i in 0..10_485 {
+    pieces.push(all.slice(i * 100, i * 100 + 100))
+  }
+  measure("pieces-1048500", fn() -> Int {
+    var h = blake3.hasher()
+    for p in pieces {
+      h.add(p)
+    }
+    first(h.hash().bytes())
+  })
+
+  var h = blake3.hasher()
+  h.add(message)
+  let output = h.output()
+  measure("output-1048576", fn() -> Int { first(output.part(0, 1_048_576).slice(1_048_572, 1_048_576)) })
+
+  let ways = [Way("one", 1), Way("half", 0), Way("all", os.cores())]
+  for way in ways {
+    measure("hash-16777216-{way.name}", fn() -> Int { hashed(all, way.cores) })
+  }
+  for way in ways {
+    measure("file-536870912-{way.name}", fn() -> Int { hashed_file(file, way.cores) })
+  }
+}

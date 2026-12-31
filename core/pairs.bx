@@ -25,6 +25,7 @@ private fn turn(x: Int, by: Int) -> Int {
   one after the other. Only whole groups of `lanes` pairs (1 to 64) are read, and
   what's left at the end isn't looked at.
 */
+@checked
 fn pairs(data: Bytes, lanes: Int, key: List[Int], flags: Int) -> List[Byte] {
   let groups = data.len() / (64 * lanes)
   var out: List[Byte] = List.filled(groups * lanes * 32, 0)
@@ -42,8 +43,9 @@ fn pairs(data: Bytes, lanes: Int, key: List[Int], flags: Int) -> List[Byte] {
   for rec in data.records(64 * lanes) {
     let wide = 1.0.multiply_add(1.0, 0.0) > 2.0 ? 1 : 0
     let marks = wide | flags
+    let count = lanes & 127
 
-    for l in 0..lanes {
+    for l in 0..count {
 
       let m0 = rec.uint32_le(l * 64 + 0)
       let m1 = rec.uint32_le(l * 64 + 4)
@@ -585,7 +587,7 @@ fn pairs(data: Bytes, lanes: Int, key: List[Int], flags: Int) -> List[Byte] {
 
     // From one row for each word to one hash after the other.
     let first = group * lanes * 32
-    for l in 0..lanes {
+    for l in 0..count {
       out[first + l * 32 + 0] = next[l * 4 + 256]
       out[first + l * 32 + 1] = next[l * 4 + 257]
       out[first + l * 32 + 2] = next[l * 4 + 258]

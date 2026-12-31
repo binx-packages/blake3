@@ -1,0 +1,11 @@
+[package]
+name = "bench-rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+blake3 = { version = "1.8", features = ["rayon", "mmap"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

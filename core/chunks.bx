@@ -22,6 +22,10 @@
       `multiply_add` in it, for processors that have the instruction. Those also
       have AVX2, and that version does 8 lanes with each instruction. It's what
       `wide` is for, which is always 0.
+    - `& 127` says that there are few lanes, so that no place in the data is
+      calculated with an overflow.
+    - The checks are on (`@checked`), also in a program built without them: LLVM
+      learns from them where the data ends, and without that it gives up.
 */
 
 import math
@@ -45,6 +49,7 @@ private fn turn(x: Int, by: Int) -> Int {
   `data` starts with the first chunk, whose number is `counter`. `key` has 8
   words, and `flags` the ones that every block has.
 */
+@checked
 fn chunks(data: Bytes, lanes: Int, groups: Int, key: List[Int], counter: Int, flags: Int) -> List[Byte] {
   let zero = data.len() >> 62
   var out: List[Byte] = List.filled(groups * lanes * 32, 0)
@@ -56,9 +61,10 @@ fn chunks(data: Bytes, lanes: Int, groups: Int, key: List[Int], counter: Int, fl
     if group == groups {
       break
     }
+    let count = lanes & 127
     let number = counter +% group *% lanes
 
-    for l in 0..lanes {
+    for l in 0..count {
       next[l * 4 + 256] = (key[0] >> 0) & 255
       next[l * 4 + 257] = (key[0] >> 8) & 255
       next[l * 4 + 258] = (key[0] >> 16) & 255
@@ -97,7 +103,7 @@ fn chunks(data: Bytes, lanes: Int, groups: Int, key: List[Int], counter: Int, fl
       let wide = 1.0.multiply_add(1.0, 0.0) > 2.0 ? 1 : 0
       let marks = wide | flags | (b == 0 ? 1 : b == 15 ? 2 : 0)
 
-      for l in 0..lanes {
+      for l in 0..count {
         state[l * 4 + 2816] = next[l * 4 + 256]
         state[l * 4 + 2817] = next[l * 4 + 257]
         state[l * 4 + 2818] = next[l * 4 + 258]
@@ -132,7 +138,7 @@ fn chunks(data: Bytes, lanes: Int, groups: Int, key: List[Int], counter: Int, fl
         state[l * 4 + 4611] = next[l * 4 + 2051]
       }
 
-      for l in 0..lanes {
+      for l in 0..count {
 
         let m0 = rec.uint32_le(l * 1024 + b * 64 + 0)
         let m1 = rec.uint32_le(l * 1024 + b * 64 + 4)
@@ -675,7 +681,7 @@ fn chunks(data: Bytes, lanes: Int, groups: Int, key: List[Int], counter: Int, fl
 
     // From one row for each word to one hash after the other.
     let first = group * lanes * 32
-    for l in 0..lanes {
+    for l in 0..count {
       out[first + l * 32 + 0] = next[l * 4 + 256]
       out[first + l * 32 + 1] = next[l * 4 + 257]
       out[first + l * 32 + 2] = next[l * 4 + 258]

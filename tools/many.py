@@ -65,6 +65,10 @@ CHUNKS = '''/*
       `multiply_add` in it, for processors that have the instruction. Those also
       have AVX2, and that version does 8 lanes with each instruction. It's what
       `wide` is for, which is always 0.
+    - `& 127` says that there are few lanes, so that no place in the data is
+      calculated with an overflow.
+    - The checks are on (`@checked`), also in a program built without them: LLVM
+      learns from them where the data ends, and without that it gives up.
 */
 ''' + SMALL + '''
 /*
@@ -74,6 +78,7 @@ CHUNKS = '''/*
   `data` starts with the first chunk, whose number is `counter`. `key` has 8
   words, and `flags` the ones that every block has.
 */
+@checked
 fn chunks(data: Bytes, lanes: Int, groups: Int, key: List[Int], counter: Int, flags: Int) -> List[Byte] {
   let zero = data.len() >> 62
   var out: List[Byte] = List.filled(groups * lanes * 32, 0)
@@ -85,19 +90,20 @@ fn chunks(data: Bytes, lanes: Int, groups: Int, key: List[Int], counter: Int, fl
     if group == groups {
       break
     }
+    let count = lanes & 127
     let number = counter +%% group *%% lanes
 
-    for l in 0..lanes {
+    for l in 0..count {
 START    }
 
     for b in 0..16 {
       let wide = 1.0.multiply_add(1.0, 0.0) > 2.0 ? 1 : 0
       let marks = wide | flags | (b == 0 ? 1 : b == 15 ? 2 : 0)
 
-      for l in 0..lanes {
+      for l in 0..count {
 COPY      }
 
-      for l in 0..lanes {
+      for l in 0..count {
 ''' % ((STATE + 8) * ROW, (NEXT + 8) * ROW)
 
 PAIRS = '''/*
@@ -113,6 +119,7 @@ PAIRS = '''/*
   one after the other. Only whole groups of `lanes` pairs (1 to 64) are read, and
   what's left at the end isn't looked at.
 */
+@checked
 fn pairs(data: Bytes, lanes: Int, key: List[Int], flags: Int) -> List[Byte] {
   let groups = data.len() / (64 * lanes)
   var out: List[Byte] = List.filled(groups * lanes * 32, 0)
@@ -122,8 +129,9 @@ KEY
   for rec in data.records(64 * lanes) {
     let wide = 1.0.multiply_add(1.0, 0.0) > 2.0 ? 1 : 0
     let marks = wide | flags
+    let count = lanes & 127
 
-    for l in 0..lanes {
+    for l in 0..count {
 ''' % ((NEXT + 8) * ROW)
 
 
@@ -150,7 +158,7 @@ def rounds(put):
 def turned(put):
     put("    // From one row for each word to one hash after the other.")
     put("    let first = group * lanes * 32")
-    put("    for l in 0..lanes {")
+    put("    for l in 0..count {")
     for i in range(8):
         for k in range(4):
             put(f"      out[first + l * 32 + {4 * i + k}] = next[l * 4 + {(NEXT + i) * ROW + k}]")

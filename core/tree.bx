@@ -10,7 +10,7 @@
 */
 
 import chunks.{chunks}
-import one.{CHUNK_END, PARENT, chunk, output}
+import one.{CHUNK_END, PARENT, ROOT, chunk, output}
 import pairs.{pairs}
 
 let CHUNK = 1024
@@ -57,7 +57,7 @@ fn pair_node(both: Bytes, key: List[Int], flags: Int) -> List[Int] {
   node
 }
 
-// The hash (chaining value) of a node that isn't the root.
+// The first 32 bytes that a node gives.
 fn value(node: List[Int]) -> Bytes {
   output(node, 0, 1).to_bytes().slice(0, 32)
 }
@@ -86,16 +86,33 @@ fn node_of(data: Bytes, key: List[Int], counter: Int, flags: Int) -> List[Int] {
     return chunk_node(data, 0, size, key, counter, flags)
   }
 
-  // All the chunks but the last, which may be shorter.
-  let whole = (size - 1) / CHUNK
-  var hashes = chunks(data, whole, 1, key, counter, flags)
-  hashes.append(chunk(data, whole * CHUNK, size - whole * CHUNK, key, counter + whole, flags, CHUNK_END))
+  // The first whole chunks four by four, and what's left one by one.
+  let fours = size / (4 * CHUNK) * 4
+  var hashes = fours == 0 ? [] : chunks(data, fours, 1, key, counter, flags)
+  for i in fours..(size + CHUNK - 1) / CHUNK {
+    let rest = size - i * CHUNK
+    hashes.append(chunk(
+      data, i * CHUNK, rest < CHUNK ? rest : CHUNK, key, counter + i, flags, CHUNK_END
+    ))
+  }
 
   var left = hashes.to_bytes()
   while left.len() > 64 {
     left = level(left, key, flags)
   }
   pair_node(left, key, flags)
+}
+
+/*
+  The hash of all of the data, 32 bytes, for up to 65,536 bytes.
+*/
+fn root(data: Bytes, key: List[Int], flags: Int) -> Bytes {
+  if data.len() <= CHUNK {
+    return chunk(data, 0, data.len(), key, 0, flags, CHUNK_END | ROOT).to_bytes()
+  }
+  var node = node_of(data, key, 0, flags)
+  node[25] = node[25] | ROOT
+  value(node)
 }
 
 /*
