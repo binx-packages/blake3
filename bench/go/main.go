@@ -122,13 +122,17 @@ func main() {
 		return first(out[1048572:])
 	})
 
-	// How many cores is these packages' own choice.
-	measure("hash-16777216-one", func() uint32 {
+	// zeebo uses one core, and luke as many as Go has.
+	cores := "one"
+	if os.Args[1] == "luke" {
+		cores = "all"
+	}
+	measure("hash-16777216-"+cores, func() uint32 {
 		sum := w.sum(all)
 		return first(sum[:])
 	})
 	buffer := make([]byte, 1048576)
-	measure("file-536870912-one", func() uint32 {
+	measure("file-536870912-"+cores, func() uint32 {
 		f, err := os.Open(os.Args[2])
 		if err != nil {
 			panic(err)
