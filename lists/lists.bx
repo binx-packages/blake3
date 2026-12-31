@@ -1,0 +1,329 @@
+/*
+  lists.bx: lists of files with their hashes, as the program b3sum makes and
+  checks them.
+
+    d74981efa70a0c880b8d8c1985d075dbcbf679b99a5f9914e5aaf96b831a9e24  menu.txt
+    BLAKE3 (menu.txt) = d74981efa70a0c880b8d8c1985d075dbcbf679b99a5f9914e5aaf96b831a9e24
+
+  A list often comes from the same stranger as the files. So its names can only
+  lead to files inside the folder that is checked: not `/etc/passwd`, not
+  `../notes.txt`, not a link that leads outside, and not a device or a pipe,
+  which could keep the program waiting for ever.
+*/
+
+import fs
+import hashing.hasher.{Hasher, hasher}
+import hashing.sum.{Hash, from_hex}
+
+// How the lines of a list look: hash and name, or the name between brackets.
+enum Style {
+  Plain = "plain"
+  Tagged = "tagged"
+}
+
+// What the check of a file says, in the words of b3sum where it has one.
+enum State {
+  // The file is the one that was hashed.
+  Same = "OK"
+  // It isn't.
+  Different = "FAILED"
+  // It isn't there, or it can't be read.
+  Unreadable = "FAILED open or read"
+  // The name leads out of the folder, or to something that isn't a file.
+  Refused = "REFUSED"
+}
+
+// A line of a list.
+type Line {
+  name: String
+  hash: Hash
+}
+
+// The answer for one file of a list. `reason` says more when it isn't `Same`.
+type Checked {
+  name: String
+  state: State
+  reason: String = ""
+
+  /*
+    One line for a person: `menu.txt: OK`. What could play tricks on a
+    terminal in a stranger's name is written out: `\\n`, `\\x1b`.
+  */
+  fn text(self) -> String {
+    let more = self.reason == "" ? "" : " ({self.reason})"
+    "{visible(self.name)}: {self.state}{more}"
+  }
+}
+
+/*
+  A folder whose files are hashed or checked. The names in a list are from here
+  on, with `/` between folders.
+*/
+type Folder {
+  path: String
+  // How `list` writes the lines. `check` reads both.
+  style: Style = Plain
+  // For large files, as in `Hasher.on_cores`.
+  cores: Int = 0
+  // A list longer than this, in bytes and in lines, is refused.
+  most_bytes: Int = 16_777_216
+  most_files: Int = 100_000
+
+  /*
+    The list of these files, one line for each. It fails at the first one that
+    can't be read, and for a name that `check` would refuse.
+  */
+  fn list(self, names: List[String]) -> String! {
+    let root = fs.real_path(self.path)
+    var out: List[String] = []
+    for name in names {
+      match place(root, name) {
+        Found(path) -> out.push(line_of(name, self.hash_at(path), self.style))
+        Outside(why) -> return Invalid("\"{visible(name)}\" can't be in a list: {why}")
+        Gone(why) -> return error(why)
+      }
+    }
+    out.join("")
+  }
+
+  /*
+    Checks each file of a list, and gives an answer for each, in the same order.
+    `all_same` says whether every one is right. It fails only when the list
+    itself is wrong or too long. A file that the list has many times is read once.
+  */
+  fn check(self, list: String) -> List[Checked]! {
+    let lines = self.read(list)
+    let root = fs.real_path(self.path)
+    var seen: Map[String, Hash] = {}
+    var out: List[Checked] = []
+    for line in lines {
+      match place(root, line.name) {
+        Found(path) -> {
+          match seen[path] {
+            some(hash) -> out.push(compared(line, hash))
+            none -> {
+              match self.hash_at(path) {
+                ok(hash) -> {
+                  seen[path] = hash
+                  out.push(compared(line, hash))
+                }
+                err(e) -> out.push(Checked(line.name, Unreadable, visible(e.message)))
+              }
+            }
+          }
+        }
+        Outside(why) -> out.push(Checked(line.name, Refused, why))
+        Gone(why) -> out.push(Checked(line.name, Unreadable, visible(why)))
+      }
+    }
+    out
+  }
+
+  /*
+    The lines of a list, of either style. A line that isn't right, an empty
+    one too, fails with Invalid and says which: half a list would pass for a
+    whole one.
+  */
+  fn read(self, list: String) -> List[Line]! {
+    if list.len() > self.most_bytes {
+      return Invalid("the list has {list.len()} bytes: the most is {self.most_bytes} (`most_bytes`)")
+    }
+    var out: List[Line] = []
+    var at = 0
+    while at < list.len() {
+      let end = list.find("\n", at) ?? list.len()
+      if out.len() == self.most_files {
+        return Invalid("the list has more than {self.most_files} files (`most_files`)")
+      }
+      let line = line_from(list.slice(at, end)) catch e {
+        return Invalid("line {out.len() + 1} of the list: {e.message}")
+      }
+      out.push(line)
+      at = end + 1
+    }
+    if out.len() == 0 {
+      return Invalid("the list is empty: it wouldn't check anything")
+    }
+    out
+  }
+
+  private fn hash_at(self, path: String) -> Hash! {
+    var h: Hasher = hasher().on_cores(self.cores)
+    h.add_file(path)
+    h.hash()
+  }
+}
+
+// Is every file of the list the one that was hashed? Not when there are none.
+fn all_same(answers: List[Checked]) -> Bool {
+  for a in answers {
+    if a.state != Same {
+      return false
+    }
+  }
+  answers.len() > 0
+}
+
+private fn compared(line: Line, hash: Hash) -> Checked {
+  Checked(line.name, hash.equals(line.hash) ? Same : Different)
+}
+
+// ================================================================ where a name leads
+
+private enum Place {
+  Found(path: String)
+  Outside(why: String)
+  Gone(why: String)
+}
+
+// The file that a name of a list leads to, if it's inside `root`.
+private fn place(root: String, name: String) -> Place {
+  let wrong = wrong_name(name)
+  if wrong != "" {
+    return Outside(wrong)
+  }
+  file_at(root.ends_with("/") ? root : root + "/", name) catch e { Gone(e.message) }
+}
+
+// Without links: what counts is where the file really is.
+private fn file_at(inside: String, name: String) -> Place! {
+  let path = fs.real_path(inside + name)
+  if not path.starts_with(inside) {
+    return Outside("it leads out of the folder")
+  }
+  fs.info(path)?.kind == fs.Regular ? Found(path) : Outside("it isn't a file")
+}
+
+// What's wrong with a name, or "".
+private fn wrong_name(name: String) -> String {
+  if name == "" {
+    return "the name is empty"
+  }
+  if name.contains("\0") or name.contains("\u{FFFD}") {
+    return "the name has a character that no list can hold"
+  }
+  if name.starts_with("/") {
+    return "the name starts at the root of the disk"
+  }
+  for part in name.split("/") {
+    if part == ".." {
+      return "the name goes up with \"..\""
+    }
+  }
+  ""
+}
+
+// ================================================================ the lines
+
+// A line with its end. A name with a backslash or a line end in it is written
+// with \\, \n and \r, and the line then starts with a backslash.
+private fn line_of(name: String, hash: Hash, style: Style) -> String {
+  let written = name.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+  let mark = written == name ? "" : "\\"
+  match style {
+    Plain -> "{mark}{hash.hex()}  {written}\n"
+    Tagged -> "{mark}BLAKE3 ({written}) = {hash.hex()}\n"
+  }
+}
+
+// The line that this text writes, of either style.
+private fn line_from(text: String) -> Line! {
+  var line = text
+  while line.ends_with("\r") {
+    line = line.slice(0, line.len() - 1)
+  }
+  if line == "" {
+    return Invalid("it's empty")
+  }
+  let escaped = line.starts_with("\\")
+  if escaped {
+    line = line.slice(1, line.len())
+  }
+
+  var name = ""
+  var hex = ""
+  if line.starts_with("BLAKE3 (") {
+    let end = line.find_last(") = ") ?? 0
+    if end < 8 {
+      return Invalid("after \"BLAKE3 (\" comes a name, then \") = \" and the hash")
+    }
+    name = line.slice(8, end)
+    hex = line.slice(end + 4, line.len())
+  } else {
+    let end = line.find("  ") ?? 0
+    if end == 0 {
+      return Invalid("it isn't a hash, two spaces and a name")
+    }
+    name = line.slice(end + 2, line.len())
+    hex = line.slice(0, end)
+  }
+
+  let hash = from_hex(hex)
+  if escaped {
+    name = unescaped(name)
+  }
+  if name == "" {
+    return Invalid("the name is empty")
+  }
+  Line(name, hash)
+}
+
+private fn unescaped(name: String) -> String! {
+  var out: List[Byte] = []
+  var i = 0
+  while i < name.len() {
+    var c = name.byte(i)
+    if c == 92 {
+      i += 1
+      c = match i < name.len() ? name.byte(i) : 0 {
+        92 -> 92
+        110 -> 10
+        114 -> 13
+        _ -> return Invalid("a backslash in the name is followed by something else than \\, n or r")
+      }
+    }
+    out.push(c & 255)
+    i += 1
+  }
+  out.to_bytes().to_string_lossy()
+}
+
+/*
+  A text from a stranger, with what a terminal would obey written out: control
+  characters (ESC starts a command), and those that turn the direction of a text,
+  with which `exe.txt` can look like another name.
+*/
+private fn visible(text: String) -> String {
+  var out: List[Byte] = []
+  var i = 0
+  while i < text.len() {
+    let c = text.byte(i)
+    let second = i + 1 < text.len() ? text.byte(i + 1) : 0
+    let third = i + 2 < text.len() ? text.byte(i + 2) : 0
+    let turns = ((second == 0x80 and third >= 0xAA and third <= 0xAE) or
+      (second == 0x81 and third >= 0xA6 and third <= 0xA9))
+
+    if c == 10 {
+      out.append("\\n".to_bytes())
+    } else if c == 13 {
+      out.append("\\r".to_bytes())
+    } else if c < 32 or c == 127 {
+      out.append("\\x{hex2(c)}".to_bytes())
+    } else if c == 0xC2 and second < 0xA0 {
+      out.append("\\x{hex2(second)}".to_bytes())
+      i += 1
+    } else if c == 0xE2 and turns {
+      out.append("\\u20{hex2(second == 0x80 ? third - 0x80 : third - 0x40)}".to_bytes())
+      i += 2
+    } else {
+      out.push(c & 255)
+    }
+    i += 1
+  }
+  out.to_bytes().to_string_lossy()
+}
+
+private fn hex2(n: Int) -> String {
+  let digits = "0123456789abcdef"
+  digits.slice(n >> 4, (n >> 4) + 1) + digits.slice(n & 15, (n & 15) + 1)
+}
