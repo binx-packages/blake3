@@ -1,0 +1,217 @@
+/*
+  lists_test.bx: lists of files, made and checked, and what a hostile list tries.
+*/
+
+import blake3
+import command
+import fs
+
+let MENU = "d74981efa70a0c880b8d8c1985d075dbcbf679b99a5f9914e5aaf96b831a9e24"
+let ZEROS = "0000000000000000000000000000000000000000000000000000000000000000"
+
+// The message of a failure, "" when there's none.
+fn refused[T](f: fn() -> T!) -> String {
+  match f() {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+// Checks that a message says this.
+fn has(message: String, part: String) {
+  assert(message.contains(part), message)
+}
+
+// A new folder with two files in it, and a secret beside it. `d74981...` is the
+// hash of "hello world".
+fn cafe(name: String) -> blake3.Folder! {
+  let root = "{fs.temp_dir()}/{name}"
+  fs.make_dir("{root}/cafe/photos")
+  fs.write("{root}/cafe/menu.txt", "hello world")
+  fs.write("{root}/cafe/photos/terrace.jpg", "a photo")
+  fs.write("{root}/secret.txt", "hello world")
+  blake3.Folder("{root}/cafe")
+}
+
+// The state of the only file in a list.
+fn state(folder: blake3.Folder, list: String) -> blake3.State! {
+  let answers = folder.check(list)
+  assert_eq(answers.len(), 1)
+  answers[0].state
+}
+
+// ================================================================ made and checked
+
+fn test_a_list() -> ! {
+  let folder = cafe("list")
+  let list = folder.list(["menu.txt", "photos/terrace.jpg"])
+  let photo = blake3.hash_text("a photo").hex()
+  assert_eq(list, "{MENU}  menu.txt\n{photo}  photos/terrace.jpg\n")
+
+  let answers = folder.check(list)
+  assert(blake3.all_same(answers))
+  assert_eq(answers[0].text(), "menu.txt: OK")
+  assert_eq(answers[1].name, "photos/terrace.jpg")
+
+  var tagged = folder
+  tagged.style = blake3.Tagged
+  let other = tagged.list(["menu.txt"])
+  assert_eq(other, "BLAKE3 (menu.txt) = {MENU}\n")
+  assert(blake3.all_same(folder.check(other)))
+  assert(blake3.all_same(folder.check(other + list)))
+}
+
+fn test_a_changed_file() -> ! {
+  let folder = cafe("changed")
+  let list = folder.list(["menu.txt", "photos/terrace.jpg"])
+  fs.write("{folder.path}/menu.txt", "hello World")
+  fs.remove("{folder.path}/photos/terrace.jpg")
+
+  let answers = folder.check(list)
+  assert_eq(answers[0].text(), "menu.txt: FAILED")
+  assert_eq(answers[1].state, blake3.Unreadable)
+  has(answers[1].text(), "photos/terrace.jpg: FAILED open or read (")
+  assert(not blake3.all_same(answers))
+  assert(not blake3.all_same([]))
+}
+
+fn test_a_file_that_nobody_may_read() -> ! {
+  let folder = cafe("locked")
+  let list = folder.list(["menu.txt"])
+  fs.set_permissions("{folder.path}/menu.txt", "000")
+  let found = state(folder, list)
+  fs.set_permissions("{folder.path}/menu.txt", "600")
+  let same = fs.read("{folder.path}/menu.txt")
+  assert_eq(same, "hello world")
+  assert_eq(found, blake3.Unreadable)
+}
+
+// Names with a backslash or a line end, both ways and in both styles.
+fn test_odd_names() -> ! {
+  var folder = cafe("odd")
+  for style in blake3.Style.all() {
+    folder.style = style
+    for name in ["two  spaces", "a\\b", "two\nlines", "end\r", "(x) = y", " first", "Orléans ☕", "BLAKE3 (x) = y"] {
+      fs.write("{folder.path}/{name}", "hello world")
+      let list = folder.list([name])
+      let lines = folder.read(list)
+      assert_eq(lines[0].name, name)
+      assert_eq(lines[0].hash.hex(), MENU)
+      assert_eq(list.starts_with("\\"), name.contains("\\") or name.contains("\n") or name.contains("\r"))
+      assert(blake3.all_same(folder.check(list)), name)
+    }
+  }
+}
+
+// Lines that end as on Windows, no line end at the end, and capital letters.
+fn test_other_ways_to_write_a_list() -> ! {
+  let folder = cafe("windows")
+  for list in ["{MENU}  menu.txt\r\n", "{MENU}  menu.txt", "{MENU.upper()}  menu.txt\n", "{MENU}  ./photos/./../menu.txt"] {
+    let expected = list.contains("..") ? blake3.Refused : blake3.Same
+    assert_eq(state(folder, list), expected)
+  }
+}
+
+// ================================================================ hostile lists
+
+// No name leads out of the folder, with the right hash or a wrong one.
+fn test_names_that_lead_outside() -> ! {
+  let folder = cafe("outside")
+  let secret = fs.real_path("{folder.path}/../secret.txt")
+  for name in ["../secret.txt", "photos/../../secret.txt", secret, "/etc/passwd", "..", "photos/..", "//etc/passwd"] {
+    for hash in [MENU, ZEROS] {
+      let answers = folder.check("{hash}  {name}\n")
+      assert_eq(answers[0].state, blake3.Refused)
+      assert(answers[0].reason != "")
+    }
+    has(refused(fn() => folder.list([name])), "can't be in a list")
+  }
+}
+
+// A link inside that leads outside, to a file or a folder, isn't followed. One
+// that stays inside is.
+fn test_links() -> ! {
+  let folder = cafe("links")
+  fs.link("../secret.txt", "{folder.path}/friendly.txt")
+  fs.link("..", "{folder.path}/up")
+  fs.link("menu.txt", "{folder.path}/today.txt")
+  fs.link("nowhere", "{folder.path}/broken.txt")
+
+  assert_eq(state(folder, "{MENU}  friendly.txt"), blake3.Refused)
+  assert_eq(state(folder, "{MENU}  up/secret.txt"), blake3.Refused)
+  assert_eq(state(folder, "{MENU}  today.txt"), blake3.Same)
+  assert_eq(state(folder, "{MENU}  broken.txt"), blake3.Unreadable)
+  has(refused(fn() => folder.list(["friendly.txt"])), "leads out of the folder")
+}
+
+// A folder beside ours whose name starts the same is outside too.
+fn test_a_folder_with_a_longer_name() -> ! {
+  let folder = cafe("longer")
+  fs.make_dir("{folder.path}-private")
+  fs.write("{folder.path}-private/menu.txt", "hello world")
+  fs.link("../cafe-private/menu.txt", "{folder.path}/other.txt")
+  assert_eq(state(folder, "{MENU}  other.txt"), blake3.Refused)
+}
+
+// A pipe would keep the program waiting for ever, and a folder has no bytes.
+fn test_what_is_not_a_file() -> ! {
+  let folder = cafe("pipes")
+  let _ = command.new("mkfifo").args(["{folder.path}/pipe"]).run()
+  assert_eq(state(folder, "{MENU}  pipe"), blake3.Refused)
+  assert_eq(state(folder, "{MENU}  photos"), blake3.Refused)
+  has(refused(fn() => folder.list(["photos"])), "it isn't a file")
+}
+
+fn test_the_root_as_folder() -> ! {
+  let folder = blake3.Folder("/")
+  assert_eq(state(folder, "{MENU}  no-such-file-here"), blake3.Unreadable)
+  assert_eq(state(folder, "{MENU}  /etc/passwd"), blake3.Refused)
+}
+
+// Lines that aren't right stop the check, and say which.
+fn test_wrong_lines() -> ! {
+  let folder = cafe("wrong")
+  let good = "{MENU}  menu.txt\n"
+  for bad in [
+    "", "\r", "\\", "menu.txt", "{MENU} menu.txt", "{MENU}", "{MENU}  ", "  menu.txt",
+    "{MENU.slice(0, 63)}  menu.txt", "{MENU}0  menu.txt", "x{MENU.slice(1, 64)}  menu.txt",
+    "BLAKE3 (menu.txt)", "BLAKE3 (menu.txt) = 12", "BLAKE3 () = {MENU}", "BLAKE3 (", "BLAKE3 () = ",
+    "\\{MENU}  a\\b", "\\{MENU}  a\\", "SHA256 (menu.txt) = {MENU}"
+  ] {
+    has(refused(fn() => folder.check("{good}{bad}\n{good}")), "line 2 of the list: ")
+  }
+  has(refused(fn() => folder.check("")), "the list is empty")
+  assert_eq(state(folder, "{MENU}  a\0b"), blake3.Refused)
+  assert_eq(state(folder, "{MENU}  a\u{FFFD}b"), blake3.Refused)
+  has(refused(fn() => folder.list([""])), "the name is empty")
+  has(refused(fn() => folder.list(["no-such-file"])), "no-such-file")
+  has(refused(fn() => blake3.Folder("{folder.path}/nowhere").check(good)), "nowhere")
+}
+
+// A list too long to be true is refused before anything is read. The limits are
+// settings.
+fn test_long_lists() -> ! {
+  var folder = cafe("long")
+  let list = "{MENU}  menu.txt\n".repeat(1000)
+  assert(blake3.all_same(folder.check(list)))
+
+  folder.most_files = 999
+  has(refused(fn() => folder.check(list)), "more than 999 files (`most_files`)")
+  folder.most_files = 1000
+  assert_eq(folder.check(list).len(), 1000)
+
+  folder.most_bytes = list.len() - 1
+  has(refused(fn() => folder.check(list)), "(`most_bytes`)")
+}
+
+// A name can't send commands to the terminal of who reads the answer, or make a
+// second line.
+fn test_names_that_play_tricks() -> ! {
+  let folder = cafe("tricks")
+  let answers = folder.check("\\{MENU}  \u{1b}[2J\\nmenu.txt: OK\\r\u{7f}\u{9b}\u{202e}txt\u{2066}\u{e9}\u{a0}\u{201c}\n")
+  let text = answers[0].text()
+  has(text, "\\x1b[2J\\nmenu.txt: OK\\r\\x7f\\x9b\\u202etxt\\u2066é\u{a0}“: FAILED open or read")
+  for hidden in ["\u{1b}", "\n", "\r", "\u{7f}", "\u{9b}", "\u{202e}", "\u{2066}"] {
+    assert(not text.contains(hidden))
+  }
+}

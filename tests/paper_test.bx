@@ -1,0 +1,208 @@
+/*
+  paper_test.bx: BLAKE3 a second time, written as plainly as its paper says it
+  (https://github.com/BLAKE3-team/BLAKE3-specs/blob/master/blake3.pdf), without
+  anything that makes it fast. The package has to give the same for sizes and
+  positions that the official vectors don't have.
+*/
+
+import blake3
+import crypto
+
+let IV = [
+  0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+]
+let MOVES = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+let LOW32 = 0xFFFFFFFF
+
+// ================================================================ the paper, plainly
+
+fn right(x: Int, by: Int) -> Int {
+  ((x >> by) | (x << (32 - by))) & LOW32
+}
+
+// Section 2.2: the quarter round.
+fn mix(state: List[Int], at: List[Int], x: Int, y: Int) -> List[Int] {
+  var s = state
+  let a = at[0]
+  let b = at[1]
+  let c = at[2]
+  let d = at[3]
+  s[a] = (s[a] + s[b] + x) & LOW32
+  s[d] = right(s[d] ^ s[a], 16)
+  s[c] = (s[c] + s[d]) & LOW32
+  s[b] = right(s[b] ^ s[c], 12)
+  s[a] = (s[a] + s[b] + y) & LOW32
+  s[d] = right(s[d] ^ s[a], 8)
+  s[c] = (s[c] + s[d]) & LOW32
+  s[b] = right(s[b] ^ s[c], 7)
+  s
+}
+
+// The compression function: 16 words.
+fn compress(cv: List[Int], block: List[Int], counter: Int, size: Int, flags: Int) -> List[Int] {
+  var s = cv
+  s.append(IV.slice(0, 4))
+  s.append([counter & LOW32, counter >> 32, size, flags])
+  var m = block
+  for _ in 0..7 {
+    s = mix(s, [0, 4, 8, 12], m[0], m[1])
+    s = mix(s, [1, 5, 9, 13], m[2], m[3])
+    s = mix(s, [2, 6, 10, 14], m[4], m[5])
+    s = mix(s, [3, 7, 11, 15], m[6], m[7])
+    s = mix(s, [0, 5, 10, 15], m[8], m[9])
+    s = mix(s, [1, 6, 11, 12], m[10], m[11])
+    s = mix(s, [2, 7, 8, 13], m[12], m[13])
+    s = mix(s, [3, 4, 9, 14], m[14], m[15])
+    var moved: List[Int] = []
+    for from in MOVES {
+      moved.push(m[from])
+    }
+    m = moved
+  }
+  for i in 0..8 {
+    s[i] = s[i] ^ s[i + 8]
+    s[i + 8] = s[i + 8] ^ cv[i]
+  }
+  s
+}
+
+type Node {
+  cv: List[Int]
+  block: List[Int]
+  counter: Int
+  size: Int
+  flags: Int
+
+  fn value(self) -> List[Int] {
+    compress(self.cv, self.block, self.counter, self.size, self.flags).slice(0, 8)
+  }
+}
+
+// Section 2.4: a chunk.
+fn chunk(data: Bytes, key: List[Int], counter: Int, flags: Int) -> Node {
+  var cv = key
+  var at = 0
+  while true {
+    let size = data.len() - at < 64 ? data.len() - at : 64
+    var block = data.slice(at, at + size).to_list()
+    while block.len() < 64 {
+      block.push(0)
+    }
+    var words: List[Int] = []
+    for i in 0..16 {
+      words.push(block.to_bytes().uint32_le(i * 4))
+    }
+    let last = at + size == data.len()
+    let node = Node(cv, words, counter, size, flags | (at == 0 ? 1 : 0) | (last ? 2 : 0))
+    if last {
+      return node
+    }
+    cv = node.value()
+    at += 64
+  }
+}
+
+// Section 2.1: the left part has the largest power of two of chunks that
+// leaves something for the right.
+fn tree(data: Bytes, key: List[Int], counter: Int, flags: Int) -> Node {
+  if data.len() <= 1024 {
+    return chunk(data, key, counter, flags)
+  }
+  var left = 1024
+  while left * 2 < data.len() {
+    left = left * 2
+  }
+  var words = tree(data.slice(0, left), key, counter, flags).value()
+  words.append(tree(data.slice(left, data.len()), key, counter + left / 1024, flags).value())
+  Node(key, words, 0, 64, flags | 4)
+}
+
+// Section 2.6: `count` bytes of output from byte `from` on.
+fn paper(data: Bytes, key: List[Int], flags: Int, from: Int, count: Int) -> String {
+  let root = tree(data, key, 0, flags)
+  var out = ""
+  for n in from / 64..(from + count) / 64 + 1 {
+    for word in compress(root.cv, root.block, n, root.size, root.flags | 8) {
+      for i in 0..4 {
+        let two = (word >> (8 * i)) & 255
+        out += hex2(two)
+      }
+    }
+  }
+  out.slice(from % 64 * 2, (from % 64 + count) * 2)
+}
+
+fn hex2(n: Int) -> String {
+  let digits = "0123456789abcdef"
+  digits.slice(n >> 4, (n >> 4) + 1) + digits.slice(n & 15, (n & 15) + 1)
+}
+
+// ================================================================ the same answers
+
+fn noise(size: Int) -> Bytes {
+  crypto.random_bytes(size)
+}
+
+// A number from `low` to `high`.
+fn any(low: Int, high: Int) -> Int {
+  low + crypto.random_bytes(4).uint32_le(0) % (high - low + 1)
+}
+
+fn same(data: Bytes, from: Int) {
+  let key = noise(32)
+  var words: List[Int] = []
+  for i in 0..8 {
+    words.push(key.uint32_le(i * 4))
+  }
+
+  var plain = blake3.hasher()
+  plain.add(data)
+  let what = "{data.len()} bytes, output from {from}"
+  assert(plain.hash().hex() == paper(data, IV, 0, 0, 32), "{what}: the hash")
+  assert(plain.output().part(from, 200).hex() == paper(data, IV, 0, from, 200), "{what}: the output")
+
+  var keyed = blake3.keyed_hasher(blake3.key(key) catch e { panic(e.message) })
+  keyed.add(data)
+  assert(keyed.output().part(from, 77).hex() == paper(data, words, 16, from, 77), "{what}: with a key")
+}
+
+fn test_sizes_around_every_border() {
+  for size in [0, 1, 3, 4, 5, 60, 61, 62, 63, 64, 65, 960, 961, 1023, 1024, 1025, 1026] {
+    same(noise(size), 0)
+  }
+  for chunks in [2, 3, 4, 5, 7, 63, 64, 65, 66, 96, 127, 128, 129, 191, 193, 200] {
+    for more in [0 - 1, 0, 1] {
+      same(noise(chunks * 1024 + more), 31)
+    }
+  }
+}
+
+fn test_any_size() {
+  for _ in 0..25 {
+    same(noise(any(0, 40_000)), any(0, 100_000))
+  }
+}
+
+// The number of a block of output has 64 bits, and so does the number of a chunk.
+fn test_output_far_away() {
+  for from in [0xFFFFFFFF * 64, 0x1_0000_0000 * 64, 0x7FFFFFFFFFFFFF00] {
+    same("Montréal".to_bytes(), from)
+  }
+}
+
+// Every way to cut the data gives the same hash.
+fn test_random_pieces() {
+  for _ in 0..20 {
+    let data = noise(any(60_000, 300_000))
+    let whole = blake3.hash(data).hex()
+    var h = blake3.hasher()
+    var at = 0
+    while at < data.len() {
+      let size = any(0, 90_000)
+      let end = at + size < data.len() ? at + size : data.len()
+      h.add(data.slice(at, end))
+      at = end
+    }
+    assert_eq(h.hash().hex(), whole)
+  }
+}

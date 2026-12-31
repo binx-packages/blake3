@@ -1,0 +1,97 @@
+/*
+  vectors_test.bx: the official test vectors of BLAKE3 (tests/data/test_vectors.json,
+  from https://github.com/BLAKE3-team/BLAKE3/tree/master/test_vectors): every
+  length in it, the three kinds of hash, and 131 bytes of output for each.
+*/
+
+import blake3
+import fs
+import json
+
+let KEY = "whats the Elvish word for friend"
+
+type Case {
+  input_len: Int
+  hash: String
+  keyed_hash: String
+  derive_key: String
+}
+
+type Vectors {
+  key: String
+  context_string: String
+  cases: List[Case]
+}
+
+// The input of each test: 0, 1, 2... 250, 0, 1...
+fn input(size: Int) -> Bytes {
+  var out: List[Byte] = []
+  for i in 0..size {
+    out.push(i % 251)
+  }
+  out.to_bytes()
+}
+
+fn vectors() -> List[Case]! {
+  let all: Vectors = json.decode(fs.read("tests/data/test_vectors.json"))
+  assert_eq(all.key, KEY)
+  assert_eq(all.context_string, "BLAKE3 2019-12-27 16:29:52 test vectors context")
+  assert_eq(all.cases.len(), 35)
+  all.cases
+}
+
+// Checks a hasher against the 131 bytes that the file gives, whole and in parts.
+fn check(name: String, size: Int, h: blake3.Hasher, expected: String) {
+  assert(h.hash().hex() == expected.slice(0, 64), "{name} of {size} bytes")
+  assert(h.output().part(0, 131).hex() == expected, "{name} of {size} bytes, all the output")
+  assert(h.output().part(60, 71).hex() == expected.slice(120, 262), "{name} of {size} bytes, the end")
+  assert_eq(h.count(), size)
+}
+
+fn test_at_once() -> ! {
+  for c in vectors() {
+    let data = input(c.input_len)
+    var plain = blake3.hasher()
+    plain.add(data)
+    check("hash", c.input_len, plain, c.hash)
+
+    var keyed = blake3.keyed_hasher(blake3.key(KEY.to_bytes()))
+    keyed.add(data)
+    check("keyed hash", c.input_len, keyed, c.keyed_hash)
+
+    var derived = blake3.key_hasher("BLAKE3 2019-12-27 16:29:52 test vectors context")
+    derived.add(data)
+    check("derived key", c.input_len, derived, c.derive_key)
+  }
+}
+
+fn test_in_one_line() -> ! {
+  let key = blake3.key(KEY.to_bytes())
+  for c in vectors() {
+    let data = input(c.input_len)
+    assert_eq(blake3.hash(data).hex(), c.hash.slice(0, 64))
+    assert_eq(blake3.keyed_hash(key, data).hex(), c.keyed_hash.slice(0, 64))
+    let made = blake3.derive_key("BLAKE3 2019-12-27 16:29:52 test vectors context", data)
+    assert_eq(made.bytes().hex(), c.derive_key.slice(0, 64))
+  }
+}
+
+// In pieces of many sizes, among them those around a block and a chunk.
+fn test_in_pieces() -> ! {
+  for c in vectors() {
+    let data = input(c.input_len)
+    for piece in [1, 63, 64, 65, 1000, 1024, 1025, 65_535, 65_536, 65_537] {
+      if data.len() / piece > 5_000 {
+        continue
+      }
+      var h = blake3.hasher()
+      var at = 0
+      while at < data.len() {
+        let end = at + piece < data.len() ? at + piece : data.len()
+        h.add(data.slice(at, end))
+        at = end
+      }
+      check("pieces of {piece}", c.input_len, h, c.hash)
+    }
+  }
+}
