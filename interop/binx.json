@@ -1,0 +1,9 @@
+{
+  "name": "blake3_interop",
+  "dependencies": {
+    "blake3": ".."
+  },
+  "permissions": {
+    "blake3": ["files"]
+  }
+}

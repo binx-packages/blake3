@@ -1,0 +1,41 @@
+/*
+  sums.bx: writes down the hash of each file in a folder, and says later what
+  changed. The list is one that the program b3sum reads too.
+
+    cd examples
+    binx run sums.bx make ../core      # writes BLAKE3SUMS here
+    binx run sums.bx check ../core
+*/
+
+import blake3
+import fs
+import os
+
+fn main() -> ! {
+  let args = os.args()
+  if args.len() != 2 or (args[0] != "make" and args[0] != "check") {
+    print("sums make FOLDER, or sums check FOLDER")
+    os.exit(2)
+  }
+  let folder = blake3.Folder(args[1])
+
+  if args[0] == "make" {
+    var names: List[String] = []
+    for entry in fs.entries(args[1]) {
+      if entry.kind == fs.Regular {
+        names.push(entry.name)
+      }
+    }
+    fs.write("BLAKE3SUMS", folder.list(names))
+    print("{names.len()} files in BLAKE3SUMS")
+    return
+  }
+
+  let answers = folder.check(fs.read("BLAKE3SUMS"))
+  for a in answers {
+    print(a.text())
+  }
+  if not blake3.all_same(answers) {
+    os.exit(1)
+  }
+}

@@ -1,0 +1,42 @@
+/*
+  answers.bx: hashes of many sizes, for against_c.py to compare with the official
+  C code. Each line: the size, the hash, the keyed hash, the derived key, and 100
+  bytes of output from a far place.
+*/
+
+import blake3
+
+// Bytes that look like chance, the same as in against_c.py.
+fn noise(n: Int) -> Bytes {
+  var out: List[Byte] = []
+  var x = 2026
+  for _ in 0..n {
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    out.push((x >> 56) & 255)
+  }
+  out.to_bytes()
+}
+
+fn line(all: Bytes, size: Int) -> ! {
+  let data = all.slice(0, size)
+  let key = blake3.key(all.slice(0, 32))
+  var h = blake3.hasher()
+  h.add(data)
+  let far = h.output().part(size * 1_000_003, 100)
+  let keyed = blake3.keyed_hash(key, data)
+  let derived = blake3.derive_key("montreal-cafe 2026-12-31 interop", data)
+  print("{size} {blake3.hash(data).hex()} {keyed.hex()} {derived.bytes().hex()} {far.hex()}")
+}
+
+fn main() -> ! {
+  let all = noise(6_000_000)
+  for size in 0..4_300 {
+    line(all, size)
+  }
+  for i in 1..200 {
+    line(all, 4_300 + i * 997)
+  }
+  for i in 1..60 {
+    line(all, i * 99_991)
+  }
+}
