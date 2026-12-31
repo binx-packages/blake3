@@ -305,7 +305,7 @@ On an Apple M1, December 2026, beside the official C code (BLAKE3 1.8.2, as it i
 | A file of 512 MB, 8 cores | 4.9 GB/s | **5.0 GB/s** | - |
 
 - **BinX** has every check on. **BinX, tuned** is built with `--no-preempt`, and gains nothing.
-- **Don't build with `--unchecked` for this package**: large data then takes about 1.7 times as long. The checks are what tells LLVM that it can hash four chunks at once.
+- **`--unchecked` changes nothing here**: the calculation is marked `@checked`, because the checks are what tells LLVM that it can hash four chunks at once.
 - **Large data on one core has about 73% of the C code's speed.** Both hash four chunks at once with the processor's vectors. The C code does it with instructions chosen by hand. In BinX, LLVM finds them in a loop written for it.
 - **For 64 bytes the C code is 1.4 times faster.**
 - **On Intel and AMD** the same code is built for AVX2 too, with eight chunks at once. That was not measured.

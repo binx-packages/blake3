@@ -25,8 +25,8 @@
     - `& 127` says that there are few lanes, so that no place in the data is
       calculated with an overflow.
     - The checks are on. LLVM learns from them where the data ends, and without
-      that it gives up. `@checked` asks for them in a program built with
-      `--unchecked` too, which BinX doesn't obey yet in a loop like this one.
+      that it gives up. `@checked` keeps them in a program built with
+      `--unchecked` too.
 */
 
 import math
