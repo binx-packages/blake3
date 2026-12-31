@@ -1,0 +1,5 @@
+bench/data/
+bench/rust/target/
+bench/go/bench-go
+interop/data/
+examples/BLAKE3SUMS

@@ -1,0 +1,482 @@
+/*
+  one.bx: one chunk of up to 1,024 bytes, and the output of any length.
+
+  Everything about BLAKE3 is in its paper:
+  https://github.com/BLAKE3-team/BLAKE3-specs/blob/master/blake3.pdf
+
+  Data is cut into chunks of 1,024 bytes, and a chunk into blocks of 64. Each
+  block is mixed with the 32 bytes that the block before it left (the chaining
+  value). The chunks' results are then mixed two by two, until one is left: the
+  root. Flags say what a block is, so that nothing can pass for something else.
+*/
+
+import math
+
+let LOW32 = 0xFFFFFFFF
+
+// The flags of the paper, table 3.
+let CHUNK_END = 2
+let PARENT = 4
+let ROOT = 8
+let KEYED = 16
+let CONTEXT = 32
+let MATERIAL = 64
+
+// What a hash without a key starts with, as SHA-256 does. CHUNK_START is 1.
+let START = [
+  0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+]
+
+// The lowest 32 bits, turned to the left by `by` places.
+@inline
+private fn turn(x: Int, by: Int) -> Int {
+  math.rotate_left32(x, by)
+}
+
+// The 4 bytes at `at` as a number. Those from `end` on count as 0.
+@inline
+private fn word(data: Bytes, at: Int, end: Int) -> Int {
+  if at + 4 <= end {
+    return data.uint32_le(at)
+  }
+  let a = at < end ? data.byte(at) : 0
+  let b = at + 1 < end ? data.byte(at + 1) << 8 : 0
+  let c = at + 2 < end ? data.byte(at + 2) << 16 : 0
+  a | b | c
+}
+
+/*
+  The hash (chaining value) of one chunk, 32 bytes: the `size` bytes of `data`
+  from `from` on, at most 1,024. `counter` is the chunk's number, `flags` are
+  those of every block, and `last` those of the last one.
+*/
+fn chunk(data: Bytes, from: Int, size: Int, key: List[Int], counter: Int, flags: Int, last: Int) -> List[Byte] {
+  var h0 = key[0]
+  var h1 = key[1]
+  var h2 = key[2]
+  var h3 = key[3]
+  var h4 = key[4]
+  var h5 = key[5]
+  var h6 = key[6]
+  var h7 = key[7]
+  let end = from + size
+  let blocks = size <= 64 ? 1 : (size + 63) / 64
+
+  for b in 0..blocks {
+    let at = from + b * 64
+    var m0 = word(data, at + 0, end)
+    var m1 = word(data, at + 4, end)
+    var m2 = word(data, at + 8, end)
+    var m3 = word(data, at + 12, end)
+    var m4 = word(data, at + 16, end)
+    var m5 = word(data, at + 20, end)
+    var m6 = word(data, at + 24, end)
+    var m7 = word(data, at + 28, end)
+    var m8 = word(data, at + 32, end)
+    var m9 = word(data, at + 36, end)
+    var m10 = word(data, at + 40, end)
+    var m11 = word(data, at + 44, end)
+    var m12 = word(data, at + 48, end)
+    var m13 = word(data, at + 52, end)
+    var m14 = word(data, at + 56, end)
+    var m15 = word(data, at + 60, end)
+
+    var s0 = h0
+    var s1 = h1
+    var s2 = h2
+    var s3 = h3
+    var s4 = h4
+    var s5 = h5
+    var s6 = h6
+    var s7 = h7
+    var s8 = 0x6A09E667
+    var s9 = 0xBB67AE85
+    var s10 = 0x3C6EF372
+    var s11 = 0xA54FF53A
+    var s12 = counter & LOW32
+    var s13 = (counter >> 32) & LOW32
+    var s14 = b == blocks - 1 ? end - at : 64
+    var s15 = flags | (b == 0 ? 1 : 0) | (b == blocks - 1 ? last : 0)
+
+    for _ in 0..7 {
+      // The columns.
+      s0 = s0 +% s4 +% m0
+      s12 = turn(s12 ^ s0, 16)
+      s8 = s8 +% s12
+      s4 = turn(s4 ^ s8, 20)
+      s0 = s0 +% s4 +% m1
+      s12 = turn(s12 ^ s0, 24)
+      s8 = s8 +% s12
+      s4 = turn(s4 ^ s8, 25)
+      s1 = s1 +% s5 +% m2
+      s13 = turn(s13 ^ s1, 16)
+      s9 = s9 +% s13
+      s5 = turn(s5 ^ s9, 20)
+      s1 = s1 +% s5 +% m3
+      s13 = turn(s13 ^ s1, 24)
+      s9 = s9 +% s13
+      s5 = turn(s5 ^ s9, 25)
+      s2 = s2 +% s6 +% m4
+      s14 = turn(s14 ^ s2, 16)
+      s10 = s10 +% s14
+      s6 = turn(s6 ^ s10, 20)
+      s2 = s2 +% s6 +% m5
+      s14 = turn(s14 ^ s2, 24)
+      s10 = s10 +% s14
+      s6 = turn(s6 ^ s10, 25)
+      s3 = s3 +% s7 +% m6
+      s15 = turn(s15 ^ s3, 16)
+      s11 = s11 +% s15
+      s7 = turn(s7 ^ s11, 20)
+      s3 = s3 +% s7 +% m7
+      s15 = turn(s15 ^ s3, 24)
+      s11 = s11 +% s15
+      s7 = turn(s7 ^ s11, 25)
+
+      // The diagonals.
+      s0 = s0 +% s5 +% m8
+      s15 = turn(s15 ^ s0, 16)
+      s10 = s10 +% s15
+      s5 = turn(s5 ^ s10, 20)
+      s0 = s0 +% s5 +% m9
+      s15 = turn(s15 ^ s0, 24)
+      s10 = s10 +% s15
+      s5 = turn(s5 ^ s10, 25)
+      s1 = s1 +% s6 +% m10
+      s12 = turn(s12 ^ s1, 16)
+      s11 = s11 +% s12
+      s6 = turn(s6 ^ s11, 20)
+      s1 = s1 +% s6 +% m11
+      s12 = turn(s12 ^ s1, 24)
+      s11 = s11 +% s12
+      s6 = turn(s6 ^ s11, 25)
+      s2 = s2 +% s7 +% m12
+      s13 = turn(s13 ^ s2, 16)
+      s8 = s8 +% s13
+      s7 = turn(s7 ^ s8, 20)
+      s2 = s2 +% s7 +% m13
+      s13 = turn(s13 ^ s2, 24)
+      s8 = s8 +% s13
+      s7 = turn(s7 ^ s8, 25)
+      s3 = s3 +% s4 +% m14
+      s14 = turn(s14 ^ s3, 16)
+      s9 = s9 +% s14
+      s4 = turn(s4 ^ s9, 20)
+      s3 = s3 +% s4 +% m15
+      s14 = turn(s14 ^ s3, 24)
+      s9 = s9 +% s14
+      s4 = turn(s4 ^ s9, 25)
+
+      // The words of the block change places.
+      let n0 = m2
+      let n1 = m6
+      let n2 = m3
+      let n3 = m10
+      let n4 = m7
+      let n5 = m0
+      let n6 = m4
+      let n7 = m13
+      let n8 = m1
+      let n9 = m11
+      let n10 = m12
+      let n11 = m5
+      let n12 = m9
+      let n13 = m14
+      let n14 = m15
+      let n15 = m8
+      m0 = n0
+      m1 = n1
+      m2 = n2
+      m3 = n3
+      m4 = n4
+      m5 = n5
+      m6 = n6
+      m7 = n7
+      m8 = n8
+      m9 = n9
+      m10 = n10
+      m11 = n11
+      m12 = n12
+      m13 = n13
+      m14 = n14
+      m15 = n15
+    }
+
+    h0 = (s0 ^ s8) & LOW32
+    h1 = (s1 ^ s9) & LOW32
+    h2 = (s2 ^ s10) & LOW32
+    h3 = (s3 ^ s11) & LOW32
+    h4 = (s4 ^ s12) & LOW32
+    h5 = (s5 ^ s13) & LOW32
+    h6 = (s6 ^ s14) & LOW32
+    h7 = (s7 ^ s15) & LOW32
+  }
+
+  var out: List[Byte] = List.filled(32, 0)
+  out[0] = (h0 >> 0) & 255
+  out[1] = (h0 >> 8) & 255
+  out[2] = (h0 >> 16) & 255
+  out[3] = (h0 >> 24) & 255
+  out[4] = (h1 >> 0) & 255
+  out[5] = (h1 >> 8) & 255
+  out[6] = (h1 >> 16) & 255
+  out[7] = (h1 >> 24) & 255
+  out[8] = (h2 >> 0) & 255
+  out[9] = (h2 >> 8) & 255
+  out[10] = (h2 >> 16) & 255
+  out[11] = (h2 >> 24) & 255
+  out[12] = (h3 >> 0) & 255
+  out[13] = (h3 >> 8) & 255
+  out[14] = (h3 >> 16) & 255
+  out[15] = (h3 >> 24) & 255
+  out[16] = (h4 >> 0) & 255
+  out[17] = (h4 >> 8) & 255
+  out[18] = (h4 >> 16) & 255
+  out[19] = (h4 >> 24) & 255
+  out[20] = (h5 >> 0) & 255
+  out[21] = (h5 >> 8) & 255
+  out[22] = (h5 >> 16) & 255
+  out[23] = (h5 >> 24) & 255
+  out[24] = (h6 >> 0) & 255
+  out[25] = (h6 >> 8) & 255
+  out[26] = (h6 >> 16) & 255
+  out[27] = (h6 >> 24) & 255
+  out[28] = (h7 >> 0) & 255
+  out[29] = (h7 >> 8) & 255
+  out[30] = (h7 >> 16) & 255
+  out[31] = (h7 >> 24) & 255
+  out
+}
+
+/*
+  The output, 64 bytes for each number from `first` on, `count` of them.
+
+  A node is what the root is made of, 27 numbers: the 8 words it starts with, the
+  16 words of its block, the block's length, its flags, and its counter.
+*/
+fn output(node: List[Int], first: Int, count: Int) -> List[Byte] {
+  var out: List[Byte] = List.filled(count * 64, 0)
+
+  for n in 0..count {
+    var m0 = node[8]
+    var m1 = node[9]
+    var m2 = node[10]
+    var m3 = node[11]
+    var m4 = node[12]
+    var m5 = node[13]
+    var m6 = node[14]
+    var m7 = node[15]
+    var m8 = node[16]
+    var m9 = node[17]
+    var m10 = node[18]
+    var m11 = node[19]
+    var m12 = node[20]
+    var m13 = node[21]
+    var m14 = node[22]
+    var m15 = node[23]
+
+    var s0 = node[0]
+    var s1 = node[1]
+    var s2 = node[2]
+    var s3 = node[3]
+    var s4 = node[4]
+    var s5 = node[5]
+    var s6 = node[6]
+    var s7 = node[7]
+    var s8 = 0x6A09E667
+    var s9 = 0xBB67AE85
+    var s10 = 0x3C6EF372
+    var s11 = 0xA54FF53A
+    var s12 = (node[26] +% first +% n) & LOW32
+    var s13 = ((node[26] +% first +% n) >> 32) & LOW32
+    var s14 = node[24]
+    var s15 = node[25]
+
+    for _ in 0..7 {
+      // The columns.
+      s0 = s0 +% s4 +% m0
+      s12 = turn(s12 ^ s0, 16)
+      s8 = s8 +% s12
+      s4 = turn(s4 ^ s8, 20)
+      s0 = s0 +% s4 +% m1
+      s12 = turn(s12 ^ s0, 24)
+      s8 = s8 +% s12
+      s4 = turn(s4 ^ s8, 25)
+      s1 = s1 +% s5 +% m2
+      s13 = turn(s13 ^ s1, 16)
+      s9 = s9 +% s13
+      s5 = turn(s5 ^ s9, 20)
+      s1 = s1 +% s5 +% m3
+      s13 = turn(s13 ^ s1, 24)
+      s9 = s9 +% s13
+      s5 = turn(s5 ^ s9, 25)
+      s2 = s2 +% s6 +% m4
+      s14 = turn(s14 ^ s2, 16)
+      s10 = s10 +% s14
+      s6 = turn(s6 ^ s10, 20)
+      s2 = s2 +% s6 +% m5
+      s14 = turn(s14 ^ s2, 24)
+      s10 = s10 +% s14
+      s6 = turn(s6 ^ s10, 25)
+      s3 = s3 +% s7 +% m6
+      s15 = turn(s15 ^ s3, 16)
+      s11 = s11 +% s15
+      s7 = turn(s7 ^ s11, 20)
+      s3 = s3 +% s7 +% m7
+      s15 = turn(s15 ^ s3, 24)
+      s11 = s11 +% s15
+      s7 = turn(s7 ^ s11, 25)
+
+      // The diagonals.
+      s0 = s0 +% s5 +% m8
+      s15 = turn(s15 ^ s0, 16)
+      s10 = s10 +% s15
+      s5 = turn(s5 ^ s10, 20)
+      s0 = s0 +% s5 +% m9
+      s15 = turn(s15 ^ s0, 24)
+      s10 = s10 +% s15
+      s5 = turn(s5 ^ s10, 25)
+      s1 = s1 +% s6 +% m10
+      s12 = turn(s12 ^ s1, 16)
+      s11 = s11 +% s12
+      s6 = turn(s6 ^ s11, 20)
+      s1 = s1 +% s6 +% m11
+      s12 = turn(s12 ^ s1, 24)
+      s11 = s11 +% s12
+      s6 = turn(s6 ^ s11, 25)
+      s2 = s2 +% s7 +% m12
+      s13 = turn(s13 ^ s2, 16)
+      s8 = s8 +% s13
+      s7 = turn(s7 ^ s8, 20)
+      s2 = s2 +% s7 +% m13
+      s13 = turn(s13 ^ s2, 24)
+      s8 = s8 +% s13
+      s7 = turn(s7 ^ s8, 25)
+      s3 = s3 +% s4 +% m14
+      s14 = turn(s14 ^ s3, 16)
+      s9 = s9 +% s14
+      s4 = turn(s4 ^ s9, 20)
+      s3 = s3 +% s4 +% m15
+      s14 = turn(s14 ^ s3, 24)
+      s9 = s9 +% s14
+      s4 = turn(s4 ^ s9, 25)
+
+      // The words of the block change places.
+      let n0 = m2
+      let n1 = m6
+      let n2 = m3
+      let n3 = m10
+      let n4 = m7
+      let n5 = m0
+      let n6 = m4
+      let n7 = m13
+      let n8 = m1
+      let n9 = m11
+      let n10 = m12
+      let n11 = m5
+      let n12 = m9
+      let n13 = m14
+      let n14 = m15
+      let n15 = m8
+      m0 = n0
+      m1 = n1
+      m2 = n2
+      m3 = n3
+      m4 = n4
+      m5 = n5
+      m6 = n6
+      m7 = n7
+      m8 = n8
+      m9 = n9
+      m10 = n10
+      m11 = n11
+      m12 = n12
+      m13 = n13
+      m14 = n14
+      m15 = n15
+    }
+
+    let at = n * 64
+    let r0 = s0 ^ s8
+    out[at + 0] = (r0 >> 0) & 255
+    out[at + 1] = (r0 >> 8) & 255
+    out[at + 2] = (r0 >> 16) & 255
+    out[at + 3] = (r0 >> 24) & 255
+    let r1 = s1 ^ s9
+    out[at + 4] = (r1 >> 0) & 255
+    out[at + 5] = (r1 >> 8) & 255
+    out[at + 6] = (r1 >> 16) & 255
+    out[at + 7] = (r1 >> 24) & 255
+    let r2 = s2 ^ s10
+    out[at + 8] = (r2 >> 0) & 255
+    out[at + 9] = (r2 >> 8) & 255
+    out[at + 10] = (r2 >> 16) & 255
+    out[at + 11] = (r2 >> 24) & 255
+    let r3 = s3 ^ s11
+    out[at + 12] = (r3 >> 0) & 255
+    out[at + 13] = (r3 >> 8) & 255
+    out[at + 14] = (r3 >> 16) & 255
+    out[at + 15] = (r3 >> 24) & 255
+    let r4 = s4 ^ s12
+    out[at + 16] = (r4 >> 0) & 255
+    out[at + 17] = (r4 >> 8) & 255
+    out[at + 18] = (r4 >> 16) & 255
+    out[at + 19] = (r4 >> 24) & 255
+    let r5 = s5 ^ s13
+    out[at + 20] = (r5 >> 0) & 255
+    out[at + 21] = (r5 >> 8) & 255
+    out[at + 22] = (r5 >> 16) & 255
+    out[at + 23] = (r5 >> 24) & 255
+    let r6 = s6 ^ s14
+    out[at + 24] = (r6 >> 0) & 255
+    out[at + 25] = (r6 >> 8) & 255
+    out[at + 26] = (r6 >> 16) & 255
+    out[at + 27] = (r6 >> 24) & 255
+    let r7 = s7 ^ s15
+    out[at + 28] = (r7 >> 0) & 255
+    out[at + 29] = (r7 >> 8) & 255
+    out[at + 30] = (r7 >> 16) & 255
+    out[at + 31] = (r7 >> 24) & 255
+    let r8 = s8 ^ node[0]
+    out[at + 32] = (r8 >> 0) & 255
+    out[at + 33] = (r8 >> 8) & 255
+    out[at + 34] = (r8 >> 16) & 255
+    out[at + 35] = (r8 >> 24) & 255
+    let r9 = s9 ^ node[1]
+    out[at + 36] = (r9 >> 0) & 255
+    out[at + 37] = (r9 >> 8) & 255
+    out[at + 38] = (r9 >> 16) & 255
+    out[at + 39] = (r9 >> 24) & 255
+    let r10 = s10 ^ node[2]
+    out[at + 40] = (r10 >> 0) & 255
+    out[at + 41] = (r10 >> 8) & 255
+    out[at + 42] = (r10 >> 16) & 255
+    out[at + 43] = (r10 >> 24) & 255
+    let r11 = s11 ^ node[3]
+    out[at + 44] = (r11 >> 0) & 255
+    out[at + 45] = (r11 >> 8) & 255
+    out[at + 46] = (r11 >> 16) & 255
+    out[at + 47] = (r11 >> 24) & 255
+    let r12 = s12 ^ node[4]
+    out[at + 48] = (r12 >> 0) & 255
+    out[at + 49] = (r12 >> 8) & 255
+    out[at + 50] = (r12 >> 16) & 255
+    out[at + 51] = (r12 >> 24) & 255
+    let r13 = s13 ^ node[5]
+    out[at + 52] = (r13 >> 0) & 255
+    out[at + 53] = (r13 >> 8) & 255
+    out[at + 54] = (r13 >> 16) & 255
+    out[at + 55] = (r13 >> 24) & 255
+    let r14 = s14 ^ node[6]
+    out[at + 56] = (r14 >> 0) & 255
+    out[at + 57] = (r14 >> 8) & 255
+    out[at + 58] = (r14 >> 16) & 255
+    out[at + 59] = (r14 >> 24) & 255
+    let r15 = s15 ^ node[7]
+    out[at + 60] = (r15 >> 0) & 255
+    out[at + 61] = (r15 >> 8) & 255
+    out[at + 62] = (r15 >> 16) & 255
+    out[at + 63] = (r15 >> 24) & 255
+  }
+  out
+}

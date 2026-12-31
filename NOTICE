@@ -1,0 +1,12 @@
+blake3, a BinX package
+Copyright 2026 Israel Pereira and the BinX contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It implements BLAKE3, by Jack O'Connor, Jean-Philippe Aumasson, Samuel Neves
+and Zooko Wilcox-O'Hearn, from its paper
+(https://github.com/BLAKE3-team/BLAKE3-specs, CC0 1.0). No code was copied.
+
+tests/data/test_vectors.json is the official file of test vectors, from
+https://github.com/BLAKE3-team/BLAKE3, dedicated to the public domain under
+CC0 1.0 (that repository also offers it under the Apache License, Version 2.0).

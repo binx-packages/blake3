@@ -1,0 +1,715 @@
+/*
+  chunks.bx: up to 64 chunks of 1,024 bytes side by side. This is where the time
+  goes when the data is large.
+
+  Written by tools/many.py: change that, not this.
+
+  The same step is done for several chunks (lanes) at once, so the loop over the
+  lanes is the innermost one and has no other loop in it. LLVM then does 4 lanes
+  with each instruction. It only does so when all of this holds, and
+  bench/run.sh shows it at once when it doesn't:
+
+    - Nothing in that loop is read or written 8 bytes at a time: that would
+      leave room for 2 lanes. A List[Int] has 8 bytes for each number, so the
+      lanes are in a List[Byte], 4 bytes for each word, lowest first.
+    - Those 4 bytes become one read of 4 only when their number is used once.
+      `^ zero` is that use. `zero` is always 0, which LLVM can't know.
+    - `low` keeps a number to 32 bits in a way that LLVM sees through.
+    - How many lanes there are is only known while the program runs. With a
+      number written here, the loop is unrolled and the vectors are lost. The
+      1,024 has to be a number written here.
+    - On Intel and AMD, BinX makes a second version of a loop with a
+      `multiply_add` in it, for processors that have the instruction. Those also
+      have AVX2, and that version does 8 lanes with each instruction. It's what
+      `wide` is for, which is always 0.
+*/
+
+import math
+
+// The lowest 32 bits.
+@inline
+private fn low(x: Int) -> Int {
+  math.rotate_left32(x, 0)
+}
+
+// The lowest 32 bits, turned to the left by `by` places.
+@inline
+private fn turn(x: Int, by: Int) -> Int {
+  math.rotate_left32(x, by)
+}
+
+/*
+  The hashes (chaining values) of `groups` times `lanes` chunks, 32 bytes for
+  each, one after the other. `lanes` is 1 to 64.
+
+  `data` starts with the first chunk, whose number is `counter`. `key` has 8
+  words, and `flags` the ones that every block has.
+*/
+fn chunks(data: Bytes, lanes: Int, groups: Int, key: List[Int], counter: Int, flags: Int) -> List[Byte] {
+  let zero = data.len() >> 62
+  var out: List[Byte] = List.filled(groups * lanes * 32, 0)
+  var state: List[Byte] = List.filled(4864, 0)
+  var next: List[Byte] = List.filled(2304, 0)
+  var group = 0
+
+  for rec in data.records(1024 * lanes) {
+    if group == groups {
+      break
+    }
+    let number = counter +% group *% lanes
+
+    for l in 0..lanes {
+      next[l * 4 + 256] = (key[0] >> 0) & 255
+      next[l * 4 + 257] = (key[0] >> 8) & 255
+      next[l * 4 + 258] = (key[0] >> 16) & 255
+      next[l * 4 + 259] = (key[0] >> 24) & 255
+      next[l * 4 + 512] = (key[1] >> 0) & 255
+      next[l * 4 + 513] = (key[1] >> 8) & 255
+      next[l * 4 + 514] = (key[1] >> 16) & 255
+      next[l * 4 + 515] = (key[1] >> 24) & 255
+      next[l * 4 + 768] = (key[2] >> 0) & 255
+      next[l * 4 + 769] = (key[2] >> 8) & 255
+      next[l * 4 + 770] = (key[2] >> 16) & 255
+      next[l * 4 + 771] = (key[2] >> 24) & 255
+      next[l * 4 + 1024] = (key[3] >> 0) & 255
+      next[l * 4 + 1025] = (key[3] >> 8) & 255
+      next[l * 4 + 1026] = (key[3] >> 16) & 255
+      next[l * 4 + 1027] = (key[3] >> 24) & 255
+      next[l * 4 + 1280] = (key[4] >> 0) & 255
+      next[l * 4 + 1281] = (key[4] >> 8) & 255
+      next[l * 4 + 1282] = (key[4] >> 16) & 255
+      next[l * 4 + 1283] = (key[4] >> 24) & 255
+      next[l * 4 + 1536] = (key[5] >> 0) & 255
+      next[l * 4 + 1537] = (key[5] >> 8) & 255
+      next[l * 4 + 1538] = (key[5] >> 16) & 255
+      next[l * 4 + 1539] = (key[5] >> 24) & 255
+      next[l * 4 + 1792] = (key[6] >> 0) & 255
+      next[l * 4 + 1793] = (key[6] >> 8) & 255
+      next[l * 4 + 1794] = (key[6] >> 16) & 255
+      next[l * 4 + 1795] = (key[6] >> 24) & 255
+      next[l * 4 + 2048] = (key[7] >> 0) & 255
+      next[l * 4 + 2049] = (key[7] >> 8) & 255
+      next[l * 4 + 2050] = (key[7] >> 16) & 255
+      next[l * 4 + 2051] = (key[7] >> 24) & 255
+    }
+
+    for b in 0..16 {
+      let wide = 1.0.multiply_add(1.0, 0.0) > 2.0 ? 1 : 0
+      let marks = wide | flags | (b == 0 ? 1 : b == 15 ? 2 : 0)
+
+      for l in 0..lanes {
+        state[l * 4 + 2816] = next[l * 4 + 256]
+        state[l * 4 + 2817] = next[l * 4 + 257]
+        state[l * 4 + 2818] = next[l * 4 + 258]
+        state[l * 4 + 2819] = next[l * 4 + 259]
+        state[l * 4 + 3072] = next[l * 4 + 512]
+        state[l * 4 + 3073] = next[l * 4 + 513]
+        state[l * 4 + 3074] = next[l * 4 + 514]
+        state[l * 4 + 3075] = next[l * 4 + 515]
+        state[l * 4 + 3328] = next[l * 4 + 768]
+        state[l * 4 + 3329] = next[l * 4 + 769]
+        state[l * 4 + 3330] = next[l * 4 + 770]
+        state[l * 4 + 3331] = next[l * 4 + 771]
+        state[l * 4 + 3584] = next[l * 4 + 1024]
+        state[l * 4 + 3585] = next[l * 4 + 1025]
+        state[l * 4 + 3586] = next[l * 4 + 1026]
+        state[l * 4 + 3587] = next[l * 4 + 1027]
+        state[l * 4 + 3840] = next[l * 4 + 1280]
+        state[l * 4 + 3841] = next[l * 4 + 1281]
+        state[l * 4 + 3842] = next[l * 4 + 1282]
+        state[l * 4 + 3843] = next[l * 4 + 1283]
+        state[l * 4 + 4096] = next[l * 4 + 1536]
+        state[l * 4 + 4097] = next[l * 4 + 1537]
+        state[l * 4 + 4098] = next[l * 4 + 1538]
+        state[l * 4 + 4099] = next[l * 4 + 1539]
+        state[l * 4 + 4352] = next[l * 4 + 1792]
+        state[l * 4 + 4353] = next[l * 4 + 1793]
+        state[l * 4 + 4354] = next[l * 4 + 1794]
+        state[l * 4 + 4355] = next[l * 4 + 1795]
+        state[l * 4 + 4608] = next[l * 4 + 2048]
+        state[l * 4 + 4609] = next[l * 4 + 2049]
+        state[l * 4 + 4610] = next[l * 4 + 2050]
+        state[l * 4 + 4611] = next[l * 4 + 2051]
+      }
+
+      for l in 0..lanes {
+
+        let m0 = rec.uint32_le(l * 1024 + b * 64 + 0)
+        let m1 = rec.uint32_le(l * 1024 + b * 64 + 4)
+        let m2 = rec.uint32_le(l * 1024 + b * 64 + 8)
+        let m3 = rec.uint32_le(l * 1024 + b * 64 + 12)
+        let m4 = rec.uint32_le(l * 1024 + b * 64 + 16)
+        let m5 = rec.uint32_le(l * 1024 + b * 64 + 20)
+        let m6 = rec.uint32_le(l * 1024 + b * 64 + 24)
+        let m7 = rec.uint32_le(l * 1024 + b * 64 + 28)
+        let m8 = rec.uint32_le(l * 1024 + b * 64 + 32)
+        let m9 = rec.uint32_le(l * 1024 + b * 64 + 36)
+        let m10 = rec.uint32_le(l * 1024 + b * 64 + 40)
+        let m11 = rec.uint32_le(l * 1024 + b * 64 + 44)
+        let m12 = rec.uint32_le(l * 1024 + b * 64 + 48)
+        let m13 = rec.uint32_le(l * 1024 + b * 64 + 52)
+        let m14 = rec.uint32_le(l * 1024 + b * 64 + 56)
+        let m15 = rec.uint32_le(l * 1024 + b * 64 + 60)
+
+        var s0 = low((state[l * 4 + 2816] | (state[l * 4 + 2817] << 8) | (state[l * 4 + 2818] << 16) | (state[l * 4 + 2819] << 24)) ^ zero)
+        var s1 = low((state[l * 4 + 3072] | (state[l * 4 + 3073] << 8) | (state[l * 4 + 3074] << 16) | (state[l * 4 + 3075] << 24)) ^ zero)
+        var s2 = low((state[l * 4 + 3328] | (state[l * 4 + 3329] << 8) | (state[l * 4 + 3330] << 16) | (state[l * 4 + 3331] << 24)) ^ zero)
+        var s3 = low((state[l * 4 + 3584] | (state[l * 4 + 3585] << 8) | (state[l * 4 + 3586] << 16) | (state[l * 4 + 3587] << 24)) ^ zero)
+        var s4 = low((state[l * 4 + 3840] | (state[l * 4 + 3841] << 8) | (state[l * 4 + 3842] << 16) | (state[l * 4 + 3843] << 24)) ^ zero)
+        var s5 = low((state[l * 4 + 4096] | (state[l * 4 + 4097] << 8) | (state[l * 4 + 4098] << 16) | (state[l * 4 + 4099] << 24)) ^ zero)
+        var s6 = low((state[l * 4 + 4352] | (state[l * 4 + 4353] << 8) | (state[l * 4 + 4354] << 16) | (state[l * 4 + 4355] << 24)) ^ zero)
+        var s7 = low((state[l * 4 + 4608] | (state[l * 4 + 4609] << 8) | (state[l * 4 + 4610] << 16) | (state[l * 4 + 4611] << 24)) ^ zero)
+        var s8 = 0x6A09E667
+        var s9 = 0xBB67AE85
+        var s10 = 0x3C6EF372
+        var s11 = 0xA54FF53A
+        var s12 = low(number +% l)
+        var s13 = low((number +% l) >> 32)
+        var s14 = 64
+        var s15 = marks
+
+        // Round 1.
+        s0 = low(s0 +% s4 +% m0)
+        s12 = turn(s12 ^ s0, 16)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 20)
+        s0 = low(s0 +% s4 +% m1)
+        s12 = turn(s12 ^ s0, 24)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 25)
+        s1 = low(s1 +% s5 +% m2)
+        s13 = turn(s13 ^ s1, 16)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 20)
+        s1 = low(s1 +% s5 +% m3)
+        s13 = turn(s13 ^ s1, 24)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 25)
+        s2 = low(s2 +% s6 +% m4)
+        s14 = turn(s14 ^ s2, 16)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 20)
+        s2 = low(s2 +% s6 +% m5)
+        s14 = turn(s14 ^ s2, 24)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 25)
+        s3 = low(s3 +% s7 +% m6)
+        s15 = turn(s15 ^ s3, 16)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 20)
+        s3 = low(s3 +% s7 +% m7)
+        s15 = turn(s15 ^ s3, 24)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 25)
+        s0 = low(s0 +% s5 +% m8)
+        s15 = turn(s15 ^ s0, 16)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 20)
+        s0 = low(s0 +% s5 +% m9)
+        s15 = turn(s15 ^ s0, 24)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 25)
+        s1 = low(s1 +% s6 +% m10)
+        s12 = turn(s12 ^ s1, 16)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 20)
+        s1 = low(s1 +% s6 +% m11)
+        s12 = turn(s12 ^ s1, 24)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 25)
+        s2 = low(s2 +% s7 +% m12)
+        s13 = turn(s13 ^ s2, 16)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 20)
+        s2 = low(s2 +% s7 +% m13)
+        s13 = turn(s13 ^ s2, 24)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 25)
+        s3 = low(s3 +% s4 +% m14)
+        s14 = turn(s14 ^ s3, 16)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 20)
+        s3 = low(s3 +% s4 +% m15)
+        s14 = turn(s14 ^ s3, 24)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 25)
+
+        // Round 2.
+        s0 = low(s0 +% s4 +% m2)
+        s12 = turn(s12 ^ s0, 16)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 20)
+        s0 = low(s0 +% s4 +% m6)
+        s12 = turn(s12 ^ s0, 24)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 25)
+        s1 = low(s1 +% s5 +% m3)
+        s13 = turn(s13 ^ s1, 16)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 20)
+        s1 = low(s1 +% s5 +% m10)
+        s13 = turn(s13 ^ s1, 24)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 25)
+        s2 = low(s2 +% s6 +% m7)
+        s14 = turn(s14 ^ s2, 16)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 20)
+        s2 = low(s2 +% s6 +% m0)
+        s14 = turn(s14 ^ s2, 24)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 25)
+        s3 = low(s3 +% s7 +% m4)
+        s15 = turn(s15 ^ s3, 16)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 20)
+        s3 = low(s3 +% s7 +% m13)
+        s15 = turn(s15 ^ s3, 24)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 25)
+        s0 = low(s0 +% s5 +% m1)
+        s15 = turn(s15 ^ s0, 16)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 20)
+        s0 = low(s0 +% s5 +% m11)
+        s15 = turn(s15 ^ s0, 24)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 25)
+        s1 = low(s1 +% s6 +% m12)
+        s12 = turn(s12 ^ s1, 16)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 20)
+        s1 = low(s1 +% s6 +% m5)
+        s12 = turn(s12 ^ s1, 24)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 25)
+        s2 = low(s2 +% s7 +% m9)
+        s13 = turn(s13 ^ s2, 16)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 20)
+        s2 = low(s2 +% s7 +% m14)
+        s13 = turn(s13 ^ s2, 24)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 25)
+        s3 = low(s3 +% s4 +% m15)
+        s14 = turn(s14 ^ s3, 16)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 20)
+        s3 = low(s3 +% s4 +% m8)
+        s14 = turn(s14 ^ s3, 24)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 25)
+
+        // Round 3.
+        s0 = low(s0 +% s4 +% m3)
+        s12 = turn(s12 ^ s0, 16)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 20)
+        s0 = low(s0 +% s4 +% m4)
+        s12 = turn(s12 ^ s0, 24)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 25)
+        s1 = low(s1 +% s5 +% m10)
+        s13 = turn(s13 ^ s1, 16)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 20)
+        s1 = low(s1 +% s5 +% m12)
+        s13 = turn(s13 ^ s1, 24)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 25)
+        s2 = low(s2 +% s6 +% m13)
+        s14 = turn(s14 ^ s2, 16)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 20)
+        s2 = low(s2 +% s6 +% m2)
+        s14 = turn(s14 ^ s2, 24)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 25)
+        s3 = low(s3 +% s7 +% m7)
+        s15 = turn(s15 ^ s3, 16)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 20)
+        s3 = low(s3 +% s7 +% m14)
+        s15 = turn(s15 ^ s3, 24)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 25)
+        s0 = low(s0 +% s5 +% m6)
+        s15 = turn(s15 ^ s0, 16)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 20)
+        s0 = low(s0 +% s5 +% m5)
+        s15 = turn(s15 ^ s0, 24)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 25)
+        s1 = low(s1 +% s6 +% m9)
+        s12 = turn(s12 ^ s1, 16)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 20)
+        s1 = low(s1 +% s6 +% m0)
+        s12 = turn(s12 ^ s1, 24)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 25)
+        s2 = low(s2 +% s7 +% m11)
+        s13 = turn(s13 ^ s2, 16)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 20)
+        s2 = low(s2 +% s7 +% m15)
+        s13 = turn(s13 ^ s2, 24)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 25)
+        s3 = low(s3 +% s4 +% m8)
+        s14 = turn(s14 ^ s3, 16)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 20)
+        s3 = low(s3 +% s4 +% m1)
+        s14 = turn(s14 ^ s3, 24)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 25)
+
+        // Round 4.
+        s0 = low(s0 +% s4 +% m10)
+        s12 = turn(s12 ^ s0, 16)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 20)
+        s0 = low(s0 +% s4 +% m7)
+        s12 = turn(s12 ^ s0, 24)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 25)
+        s1 = low(s1 +% s5 +% m12)
+        s13 = turn(s13 ^ s1, 16)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 20)
+        s1 = low(s1 +% s5 +% m9)
+        s13 = turn(s13 ^ s1, 24)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 25)
+        s2 = low(s2 +% s6 +% m14)
+        s14 = turn(s14 ^ s2, 16)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 20)
+        s2 = low(s2 +% s6 +% m3)
+        s14 = turn(s14 ^ s2, 24)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 25)
+        s3 = low(s3 +% s7 +% m13)
+        s15 = turn(s15 ^ s3, 16)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 20)
+        s3 = low(s3 +% s7 +% m15)
+        s15 = turn(s15 ^ s3, 24)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 25)
+        s0 = low(s0 +% s5 +% m4)
+        s15 = turn(s15 ^ s0, 16)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 20)
+        s0 = low(s0 +% s5 +% m0)
+        s15 = turn(s15 ^ s0, 24)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 25)
+        s1 = low(s1 +% s6 +% m11)
+        s12 = turn(s12 ^ s1, 16)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 20)
+        s1 = low(s1 +% s6 +% m2)
+        s12 = turn(s12 ^ s1, 24)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 25)
+        s2 = low(s2 +% s7 +% m5)
+        s13 = turn(s13 ^ s2, 16)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 20)
+        s2 = low(s2 +% s7 +% m8)
+        s13 = turn(s13 ^ s2, 24)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 25)
+        s3 = low(s3 +% s4 +% m1)
+        s14 = turn(s14 ^ s3, 16)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 20)
+        s3 = low(s3 +% s4 +% m6)
+        s14 = turn(s14 ^ s3, 24)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 25)
+
+        // Round 5.
+        s0 = low(s0 +% s4 +% m12)
+        s12 = turn(s12 ^ s0, 16)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 20)
+        s0 = low(s0 +% s4 +% m13)
+        s12 = turn(s12 ^ s0, 24)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 25)
+        s1 = low(s1 +% s5 +% m9)
+        s13 = turn(s13 ^ s1, 16)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 20)
+        s1 = low(s1 +% s5 +% m11)
+        s13 = turn(s13 ^ s1, 24)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 25)
+        s2 = low(s2 +% s6 +% m15)
+        s14 = turn(s14 ^ s2, 16)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 20)
+        s2 = low(s2 +% s6 +% m10)
+        s14 = turn(s14 ^ s2, 24)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 25)
+        s3 = low(s3 +% s7 +% m14)
+        s15 = turn(s15 ^ s3, 16)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 20)
+        s3 = low(s3 +% s7 +% m8)
+        s15 = turn(s15 ^ s3, 24)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 25)
+        s0 = low(s0 +% s5 +% m7)
+        s15 = turn(s15 ^ s0, 16)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 20)
+        s0 = low(s0 +% s5 +% m2)
+        s15 = turn(s15 ^ s0, 24)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 25)
+        s1 = low(s1 +% s6 +% m5)
+        s12 = turn(s12 ^ s1, 16)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 20)
+        s1 = low(s1 +% s6 +% m3)
+        s12 = turn(s12 ^ s1, 24)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 25)
+        s2 = low(s2 +% s7 +% m0)
+        s13 = turn(s13 ^ s2, 16)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 20)
+        s2 = low(s2 +% s7 +% m1)
+        s13 = turn(s13 ^ s2, 24)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 25)
+        s3 = low(s3 +% s4 +% m6)
+        s14 = turn(s14 ^ s3, 16)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 20)
+        s3 = low(s3 +% s4 +% m4)
+        s14 = turn(s14 ^ s3, 24)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 25)
+
+        // Round 6.
+        s0 = low(s0 +% s4 +% m9)
+        s12 = turn(s12 ^ s0, 16)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 20)
+        s0 = low(s0 +% s4 +% m14)
+        s12 = turn(s12 ^ s0, 24)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 25)
+        s1 = low(s1 +% s5 +% m11)
+        s13 = turn(s13 ^ s1, 16)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 20)
+        s1 = low(s1 +% s5 +% m5)
+        s13 = turn(s13 ^ s1, 24)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 25)
+        s2 = low(s2 +% s6 +% m8)
+        s14 = turn(s14 ^ s2, 16)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 20)
+        s2 = low(s2 +% s6 +% m12)
+        s14 = turn(s14 ^ s2, 24)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 25)
+        s3 = low(s3 +% s7 +% m15)
+        s15 = turn(s15 ^ s3, 16)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 20)
+        s3 = low(s3 +% s7 +% m1)
+        s15 = turn(s15 ^ s3, 24)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 25)
+        s0 = low(s0 +% s5 +% m13)
+        s15 = turn(s15 ^ s0, 16)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 20)
+        s0 = low(s0 +% s5 +% m3)
+        s15 = turn(s15 ^ s0, 24)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 25)
+        s1 = low(s1 +% s6 +% m0)
+        s12 = turn(s12 ^ s1, 16)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 20)
+        s1 = low(s1 +% s6 +% m10)
+        s12 = turn(s12 ^ s1, 24)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 25)
+        s2 = low(s2 +% s7 +% m2)
+        s13 = turn(s13 ^ s2, 16)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 20)
+        s2 = low(s2 +% s7 +% m6)
+        s13 = turn(s13 ^ s2, 24)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 25)
+        s3 = low(s3 +% s4 +% m4)
+        s14 = turn(s14 ^ s3, 16)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 20)
+        s3 = low(s3 +% s4 +% m7)
+        s14 = turn(s14 ^ s3, 24)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 25)
+
+        // Round 7.
+        s0 = low(s0 +% s4 +% m11)
+        s12 = turn(s12 ^ s0, 16)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 20)
+        s0 = low(s0 +% s4 +% m15)
+        s12 = turn(s12 ^ s0, 24)
+        s8 = low(s8 +% s12)
+        s4 = turn(s4 ^ s8, 25)
+        s1 = low(s1 +% s5 +% m5)
+        s13 = turn(s13 ^ s1, 16)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 20)
+        s1 = low(s1 +% s5 +% m0)
+        s13 = turn(s13 ^ s1, 24)
+        s9 = low(s9 +% s13)
+        s5 = turn(s5 ^ s9, 25)
+        s2 = low(s2 +% s6 +% m1)
+        s14 = turn(s14 ^ s2, 16)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 20)
+        s2 = low(s2 +% s6 +% m9)
+        s14 = turn(s14 ^ s2, 24)
+        s10 = low(s10 +% s14)
+        s6 = turn(s6 ^ s10, 25)
+        s3 = low(s3 +% s7 +% m8)
+        s15 = turn(s15 ^ s3, 16)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 20)
+        s3 = low(s3 +% s7 +% m6)
+        s15 = turn(s15 ^ s3, 24)
+        s11 = low(s11 +% s15)
+        s7 = turn(s7 ^ s11, 25)
+        s0 = low(s0 +% s5 +% m14)
+        s15 = turn(s15 ^ s0, 16)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 20)
+        s0 = low(s0 +% s5 +% m10)
+        s15 = turn(s15 ^ s0, 24)
+        s10 = low(s10 +% s15)
+        s5 = turn(s5 ^ s10, 25)
+        s1 = low(s1 +% s6 +% m2)
+        s12 = turn(s12 ^ s1, 16)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 20)
+        s1 = low(s1 +% s6 +% m12)
+        s12 = turn(s12 ^ s1, 24)
+        s11 = low(s11 +% s12)
+        s6 = turn(s6 ^ s11, 25)
+        s2 = low(s2 +% s7 +% m3)
+        s13 = turn(s13 ^ s2, 16)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 20)
+        s2 = low(s2 +% s7 +% m4)
+        s13 = turn(s13 ^ s2, 24)
+        s8 = low(s8 +% s13)
+        s7 = turn(s7 ^ s8, 25)
+        s3 = low(s3 +% s4 +% m7)
+        s14 = turn(s14 ^ s3, 16)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 20)
+        s3 = low(s3 +% s4 +% m13)
+        s14 = turn(s14 ^ s3, 24)
+        s9 = low(s9 +% s14)
+        s4 = turn(s4 ^ s9, 25)
+
+        let r0 = s0 ^ s8
+        next[l * 4 + 256] = (r0 >> 0) & 255
+        next[l * 4 + 257] = (r0 >> 8) & 255
+        next[l * 4 + 258] = (r0 >> 16) & 255
+        next[l * 4 + 259] = (r0 >> 24) & 255
+        let r1 = s1 ^ s9
+        next[l * 4 + 512] = (r1 >> 0) & 255
+        next[l * 4 + 513] = (r1 >> 8) & 255
+        next[l * 4 + 514] = (r1 >> 16) & 255
+        next[l * 4 + 515] = (r1 >> 24) & 255
+        let r2 = s2 ^ s10
+        next[l * 4 + 768] = (r2 >> 0) & 255
+        next[l * 4 + 769] = (r2 >> 8) & 255
+        next[l * 4 + 770] = (r2 >> 16) & 255
+        next[l * 4 + 771] = (r2 >> 24) & 255
+        let r3 = s3 ^ s11
+        next[l * 4 + 1024] = (r3 >> 0) & 255
+        next[l * 4 + 1025] = (r3 >> 8) & 255
+        next[l * 4 + 1026] = (r3 >> 16) & 255
+        next[l * 4 + 1027] = (r3 >> 24) & 255
+        let r4 = s4 ^ s12
+        next[l * 4 + 1280] = (r4 >> 0) & 255
+        next[l * 4 + 1281] = (r4 >> 8) & 255
+        next[l * 4 + 1282] = (r4 >> 16) & 255
+        next[l * 4 + 1283] = (r4 >> 24) & 255
+        let r5 = s5 ^ s13
+        next[l * 4 + 1536] = (r5 >> 0) & 255
+        next[l * 4 + 1537] = (r5 >> 8) & 255
+        next[l * 4 + 1538] = (r5 >> 16) & 255
+        next[l * 4 + 1539] = (r5 >> 24) & 255
+        let r6 = s6 ^ s14
+        next[l * 4 + 1792] = (r6 >> 0) & 255
+        next[l * 4 + 1793] = (r6 >> 8) & 255
+        next[l * 4 + 1794] = (r6 >> 16) & 255
+        next[l * 4 + 1795] = (r6 >> 24) & 255
+        let r7 = s7 ^ s15
+        next[l * 4 + 2048] = (r7 >> 0) & 255
+        next[l * 4 + 2049] = (r7 >> 8) & 255
+        next[l * 4 + 2050] = (r7 >> 16) & 255
+        next[l * 4 + 2051] = (r7 >> 24) & 255
+      }
+    }
+
+    // From one row for each word to one hash after the other.
+    let first = group * lanes * 32
+    for l in 0..lanes {
+      out[first + l * 32 + 0] = next[l * 4 + 256]
+      out[first + l * 32 + 1] = next[l * 4 + 257]
+      out[first + l * 32 + 2] = next[l * 4 + 258]
+      out[first + l * 32 + 3] = next[l * 4 + 259]
+      out[first + l * 32 + 4] = next[l * 4 + 512]
+      out[first + l * 32 + 5] = next[l * 4 + 513]
+      out[first + l * 32 + 6] = next[l * 4 + 514]
+      out[first + l * 32 + 7] = next[l * 4 + 515]
+      out[first + l * 32 + 8] = next[l * 4 + 768]
+      out[first + l * 32 + 9] = next[l * 4 + 769]
+      out[first + l * 32 + 10] = next[l * 4 + 770]
+      out[first + l * 32 + 11] = next[l * 4 + 771]
+      out[first + l * 32 + 12] = next[l * 4 + 1024]
+      out[first + l * 32 + 13] = next[l * 4 + 1025]
+      out[first + l * 32 + 14] = next[l * 4 + 1026]
+      out[first + l * 32 + 15] = next[l * 4 + 1027]
+      out[first + l * 32 + 16] = next[l * 4 + 1280]
+      out[first + l * 32 + 17] = next[l * 4 + 1281]
+      out[first + l * 32 + 18] = next[l * 4 + 1282]
+      out[first + l * 32 + 19] = next[l * 4 + 1283]
+      out[first + l * 32 + 20] = next[l * 4 + 1536]
+      out[first + l * 32 + 21] = next[l * 4 + 1537]
+      out[first + l * 32 + 22] = next[l * 4 + 1538]
+      out[first + l * 32 + 23] = next[l * 4 + 1539]
+      out[first + l * 32 + 24] = next[l * 4 + 1792]
+      out[first + l * 32 + 25] = next[l * 4 + 1793]
+      out[first + l * 32 + 26] = next[l * 4 + 1794]
+      out[first + l * 32 + 27] = next[l * 4 + 1795]
+      out[first + l * 32 + 28] = next[l * 4 + 2048]
+      out[first + l * 32 + 29] = next[l * 4 + 2049]
+      out[first + l * 32 + 30] = next[l * 4 + 2050]
+      out[first + l * 32 + 31] = next[l * 4 + 2051]
+    }
+    group += 1
+  }
+  out
+}

@@ -1,0 +1,111 @@
+/*
+  tree.bx: the tree above the chunks.
+
+  Two hashes side by side (64 bytes) make the block of the node above them. The
+  left part of a tree always has the largest power of two of chunks that leaves
+  at least one byte for the right part. Taking them two by two from the left,
+  and leaving a last one without a partner for the next level, gives that tree.
+
+  A group is 64 chunks, 64 KB: what core/chunks.bx does in one turn.
+*/
+
+import chunks.{chunks}
+import one.{CHUNK_END, PARENT, chunk, output}
+import pairs.{pairs}
+
+let CHUNK = 1024
+let GROUP = 65_536
+let LANES = 64
+
+// The node (see `output` in one.bx) of the `size` bytes from `from` on, at most
+// a chunk.
+private fn chunk_node(data: Bytes, from: Int, size: Int, key: List[Int], counter: Int, flags: Int) -> List[Int] {
+  let whole = size <= 64 ? 0 : (size - 1) / 64 * 64
+  let before = whole == 0 ? "".to_bytes() : chunk(data, from, whole, key, counter, flags, 0).to_bytes()
+  var node: List[Int] = []
+  for i in 0..8 {
+    node.push(whole == 0 ? key[i] : before.uint32_le(i * 4))
+  }
+
+  var block = data.slice(from + whole, from + size).to_list()
+  for _ in block.len()..64 {
+    block.push(0)
+  }
+  let words = block.to_bytes()
+  for i in 0..16 {
+    node.push(words.uint32_le(i * 4))
+  }
+
+  node.push(size - whole)
+  node.push(flags | CHUNK_END | (whole == 0 ? 1 : 0))
+  node.push(counter)
+  node
+}
+
+// The node above two hashes.
+fn pair_node(both: Bytes, key: List[Int], flags: Int) -> List[Int] {
+  var node: List[Int] = []
+  for i in 0..8 {
+    node.push(key[i])
+  }
+  for i in 0..16 {
+    node.push(both.uint32_le(i * 4))
+  }
+  node.push(64)
+  node.push(flags | PARENT)
+  node.push(0)
+  node
+}
+
+// The hash (chaining value) of a node that isn't the root.
+fn value(node: List[Int]) -> Bytes {
+  output(node, 0, 1).to_bytes().slice(0, 32)
+}
+
+// One level up: a hash for each pair, and the last one as it is when it has no
+// partner.
+private fn level(hashes: Bytes, key: List[Int], flags: Int) -> Bytes {
+  let count = hashes.len() / 64
+  if count <= LANES {
+    let up = pairs(hashes, count, key, flags | PARENT).to_bytes()
+    return hashes.len() % 64 == 0 ? up : up + hashes.slice(count * 64, hashes.len())
+  }
+
+  let whole = count / LANES * LANES * 64
+  let up = pairs(hashes, LANES, key, flags | PARENT).to_bytes()
+  whole == hashes.len() ? up : up + level(hashes.slice(whole, hashes.len()), key, flags)
+}
+
+/*
+  The node on top of data of 0 to 65,536 bytes that starts at chunk `counter`,
+  a multiple of 64.
+*/
+fn node_of(data: Bytes, key: List[Int], counter: Int, flags: Int) -> List[Int] {
+  let size = data.len()
+  if size <= CHUNK {
+    return chunk_node(data, 0, size, key, counter, flags)
+  }
+
+  // All the chunks but the last, which may be shorter.
+  let whole = (size - 1) / CHUNK
+  var hashes = chunks(data, whole, 1, key, counter, flags)
+  hashes.append(chunk(data, whole * CHUNK, size - whole * CHUNK, key, counter + whole, flags, CHUNK_END))
+
+  var left = hashes.to_bytes()
+  while left.len() > 64 {
+    left = level(left, key, flags)
+  }
+  pair_node(left, key, flags)
+}
+
+/*
+  The hash of each of the first `count` groups of the data, 32 bytes for each.
+  The first starts at chunk `counter`, a multiple of 64.
+*/
+fn groups_of(data: Bytes, count: Int, key: List[Int], counter: Int, flags: Int) -> Bytes {
+  var hashes = chunks(data, LANES, count, key, counter, flags).to_bytes()
+  while hashes.len() > count * 32 {
+    hashes = level(hashes, key, flags)
+  }
+  hashes
+}
