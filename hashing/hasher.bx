@@ -1,0 +1,209 @@
+/*
+  hasher.bx: a hash of data that arrives in pieces.
+
+  What it keeps is small, whatever the size of the data: up to 64 KB that wait
+  (the last of them can only be hashed when it's known whether more comes), and
+  32 bytes for each finished part of the tree, at most one for each level.
+*/
+
+import core.one.{CONTEXT, KEYED, MATERIAL, ROOT, START, chunk}
+import core.tree.{CHUNK, GROUP, groups_of, node_of, pair_node, value}
+import fs
+import hashing.cores.{Work, from_file, from_memory, how_many}
+import hashing.sum.{Hash, hash_of}
+import hashing.secret.{Key, words_of}
+import hashing.output.{Output, output_of}
+
+// How much of a file is read at a time.
+let AT_ONCE = 1_048_576
+
+/*
+  Takes data piece by piece, and gives the hash of all of it so far. A copy
+  (`var other = h`) goes its own way.
+*/
+#[Sensitive]
+type Hasher {
+  private key: List[Int]
+  private flags: Int
+  private cores: Int = 0
+
+  // The bytes that wait, at most 64 KB. Not empty once there was any data.
+  private rest: List[Byte] = []
+
+  // The hashes of the finished parts, the largest first, and how many groups
+  // of 64 KB they are together.
+  private parts: List[Byte] = []
+  private groups: Int = 0
+
+  /*
+    The same hasher with another number of cores for data of 2 MB or more that
+    comes at once, and for files. 1 is only the running process. 0, what it is at
+    first, is half of those that the program may use.
+  */
+  fn on_cores(self, count: Int) -> Hasher {
+    var h = self
+    h.cores = count
+    h
+  }
+
+  // Adds a piece, of any size.
+  var fn add(self, data: Bytes) {
+    if self.rest.len() + data.len() <= GROUP {
+      self.rest.append(data)
+      return
+    }
+
+    // What waited is made a whole group, and hashed: more follows it.
+    var from = 0
+    if self.rest.len() > 0 {
+      from = GROUP - self.rest.len()
+      self.rest.append(data.slice(0, from))
+      self.finish(groups_of(self.rest.to_bytes(), 1, self.key, self.groups * 64, self.flags))
+      self.rest = []
+    }
+
+    let left = from == 0 ? data : data.slice(from, data.len())
+    let whole = (left.len() - 1) / GROUP
+    if whole > 0 {
+      self.finish(self.many(left, whole))
+    }
+    self.rest.append(left.slice(whole * GROUP, left.len()))
+  }
+
+  // Adds a text, as its bytes in UTF-8.
+  var fn add_text(self, text: String) {
+    self.add(text.to_bytes())
+  }
+
+  /*
+    Adds what's in a file, of any size: 1 MB for each core is in memory. A .gz
+    file is taken as it is on the disk. Fails when the file can't be read, or
+    when it was replaced or cut while it was read. What was added before the
+    failure stays: start again with a new hasher.
+  */
+  var fn add_file(self, path: String) -> ! {
+    let file = fs.open_raw(path)
+    self.read_all(file) catch e {
+      file.close() catch _ {}
+      return e
+    }
+    file.close()
+  }
+
+  // The hash of all the data so far. More can be added after it.
+  fn hash(self) -> Hash {
+    if self.groups == 0 and self.rest.len() <= CHUNK {
+      return hash_of(chunk(
+        self.rest.to_bytes(), 0, self.rest.len(), self.key, 0, self.flags, 2 | ROOT
+      ).to_bytes())
+    }
+    hash_of(self.output().part(0, 32))
+  }
+
+  // As many bytes as wanted, instead of 32. The first 32 are `hash`.
+  fn output(self) -> Output {
+    var node = node_of(self.rest.to_bytes(), self.key, self.groups * 64, self.flags)
+    let parts = self.parts.to_bytes()
+    var left = parts.len()
+    while left > 0 {
+      node = pair_node(parts.slice(left - 32, left) + value(node), self.key, self.flags)
+      left -= 32
+    }
+    output_of(node)
+  }
+
+  // How many bytes were added.
+  fn count(self) -> Int {
+    self.groups * GROUP + self.rest.len()
+  }
+
+  // Starts again, with the same key or context, and the same cores.
+  var fn reset(self) {
+    self.rest = []
+    self.parts = []
+    self.groups = 0
+  }
+
+  // ---------------------------------------------------------------- inside
+
+  private var fn read_all(self, file: fs.File) -> ! {
+    // Several processes can only read a file whose size is known.
+    let info = fs.info(file.path)
+    let whole = info.kind == fs.Regular and self.rest.len() == 0 ? (info.size - 1) / GROUP : 0
+    let count = how_many(self.cores, whole)
+    if count > 1 {
+      self.finish(from_file(file.path, whole, self.work(), count))
+      file.seek(whole * GROUP)
+    }
+
+    while true {
+      let block = file.read_block(AT_ONCE)
+      match block {
+        some(data) -> self.add(data)
+        none -> break
+      }
+    }
+
+    // Did all of them read the same file?
+    if count > 1 and file.moved() {
+      return Unavailable("\"{file.path}\" was replaced while it was read")
+    }
+  }
+
+  private fn work(self) -> Work {
+    Work(self.key, self.flags, self.groups * 64)
+  }
+
+  // The hashes of the first `whole` groups of this data.
+  private fn many(self, data: Bytes, whole: Int) -> Bytes {
+    let count = how_many(self.cores, whole)
+    if count > 1 {
+      return from_memory(data, whole, self.work(), count)
+    }
+    groups_of(data, whole, self.key, self.groups * 64, self.flags)
+  }
+
+  /*
+    Adds the hashes of finished groups to the parts. Two parts of the same size
+    become one: after the group number n (from 1), as often as 2 divides n.
+  */
+  private var fn finish(self, hashes: Bytes) {
+    for i in 0..hashes.len() / 32 {
+      var top = hashes.slice(i * 32, i * 32 + 32)
+      self.groups += 1
+      var n = self.groups
+      while n % 2 == 0 {
+        let at = self.parts.len() - 32
+        top = value(pair_node(self.parts.slice(at, at + 32).to_bytes() + top, self.key, self.flags))
+        self.parts.truncate(at)
+        n = n / 2
+      }
+      self.parts.append(top)
+    }
+  }
+}
+
+// ================================================================ the three kinds
+
+// A hasher without a key.
+fn hasher() -> Hasher {
+  Hasher(START, 0)
+}
+
+// A hasher whose hash only somebody with the key can make.
+fn keyed_hasher(key: Key) -> Hasher {
+  Hasher(words_of(key.bytes()), KEYED)
+}
+
+/*
+  A hasher that makes keys from the secret data it gets, for this use.
+  The context has to be written in the program: a stranger who chose it could
+  choose the key of another use.
+*/
+@code(context)
+fn key_hasher(context: String) -> Hasher {
+  let data = context.to_bytes()
+  var h = Hasher(START, CONTEXT)
+  h.add(data)
+  Hasher(words_of(h.hash().bytes()), MATERIAL)
+}

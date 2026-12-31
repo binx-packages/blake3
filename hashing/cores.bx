@@ -1,0 +1,136 @@
+/*
+  cores.bx: large data on several cores.
+
+  The data is cut into pieces of 1 MB, each for a process of its own, and only so
+  many of them are there at the same time. Each gives back the hashes of its
+  groups of 64 KB, 32 bytes for each, and the process that asked puts them
+  together in their order.
+
+  They are linked to the process that asked: when it's stopped, so are they, and
+  when one of them is (a memory limit), so is it. Nobody waits for an answer that
+  won't come.
+*/
+
+import core.tree.{GROUP, groups_of}
+import fs
+import os
+import process
+
+// How many groups a piece has.
+let EACH = 16
+
+/*
+  How many processes to use for this many groups: `asked`, but never more than
+  the running process may use (`process.share_cores`). 0 or less is half of
+  those, so that the rest of the program goes on. Under 2 MB, one: more of them
+  wouldn't save time.
+*/
+fn how_many(asked: Int, groups: Int) -> Int {
+  let there = os.cores()
+  let wanted = asked > 0 ? asked : there / 2
+  let most = wanted < there ? wanted : there
+  let pieces = groups / EACH
+  let useful = most < pieces ? most : pieces
+  useful < 1 ? 1 : useful
+}
+
+// What each process needs to know: the key, the flags, and the number of the
+// first chunk of all.
+#[Sensitive]
+type Work {
+  key: List[Int]
+  flags: Int
+  counter: Int
+}
+
+private type Piece {
+  number: Int
+  groups: Int
+  data: Bytes = "".to_bytes()
+  path: String = ""
+}
+
+private type Done {
+  number: Int
+  hashes: Bytes
+}
+
+// ================================================================ the two places
+
+// The hashes of the first `groups` groups of this data, with `count` processes.
+fn from_memory(data: Bytes, groups: Int, work: Work, count: Int) -> Bytes {
+  let made = spread(groups, work, count, fn(number: Int, size: Int) -> Piece {
+    let from = number * EACH * GROUP
+    Piece(number, size, data: data.slice(from, from + size * GROUP))
+  })
+  // can't fail: only reading a file does.
+  made catch _ { "".to_bytes() }
+}
+
+// The same for a file, which each process reads by itself, 1 MB at a time.
+fn from_file(path: String, groups: Int, work: Work, count: Int) -> Bytes! {
+  spread(groups, work, count, fn(number: Int, size: Int) -> Piece { Piece(number, size, path: path) })
+}
+
+// ================================================================ the work
+
+// Starts a process for each piece, `count` of them at a time at most, and puts
+// their answers in order.
+private fn spread(groups: Int, work: Work, count: Int, cut: fn(Int, Int) -> Piece) -> Bytes! {
+  let done: Channel[Done!] = channel()
+  let urgent = process.priority()
+  let total = (groups + EACH - 1) / EACH
+  var out: List[Bytes] = List.filled(total, "".to_bytes())
+  var next = 0
+  var left = total
+
+  while left > 0 {
+    // The next piece is cut while the others work, and waits here.
+    let piece = next < total ? cut(next, size_of(next, groups)) : Piece(0, 0)
+    if next >= count {
+      let d = done.receive() ?? Done(0, "".to_bytes())
+      out[d.number] = d.hashes
+      left -= 1
+    }
+    if next < total {
+      process.link(spawn hash_piece(piece, work, urgent, done))
+    }
+    next += 1
+  }
+
+  var all: List[Byte] = []
+  for hashes in out {
+    all.append(hashes)
+  }
+  all.to_bytes()
+}
+
+// How many groups a piece has: the last one may have fewer.
+private fn size_of(number: Int, groups: Int) -> Int {
+  let left = groups - number * EACH
+  left < EACH ? left : EACH
+}
+
+private fn hash_piece(piece: Piece, work: Work, urgent: process.Priority, done: Channel[Done!]) {
+  urgent.set_priority()
+  done.send(answer(piece, work))
+}
+
+private fn answer(piece: Piece, work: Work) -> Done! {
+  let data = piece.path == "" ? piece.data : part_of(piece)
+  let first = work.counter + piece.number * EACH * 64
+  Done(piece.number, groups_of(data, piece.groups, work.key, first, work.flags))
+}
+
+// The bytes of a piece, from its file.
+private fn part_of(piece: Piece) -> Bytes! {
+  let file = fs.open_raw(piece.path)
+  file.seek(piece.number * EACH * GROUP)
+  let size = piece.groups * GROUP
+  let data = file.read_block(size) ?? "".to_bytes()
+  file.close()
+  if data.len() < size {
+    return Unavailable("\"{piece.path}\" got shorter while it was read")
+  }
+  data
+}

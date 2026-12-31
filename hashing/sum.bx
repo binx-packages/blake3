@@ -1,0 +1,72 @@
+/*
+  sum.bx: what hashing gives: 32 bytes, that can be written as text, read back
+  and compared.
+*/
+
+import crypto
+
+/*
+  A hash of 32 bytes. Compare two with `equals`: it takes the same time wherever
+  they differ, so nobody can guess a keyed hash by measuring.
+*/
+type Hash {
+  private sum: Bytes
+
+  // The 32 bytes.
+  fn bytes(self) -> Bytes {
+    self.sum
+  }
+
+  // The 64 hex digits, in small letters: how a hash is usually written.
+  fn hex(self) -> String {
+    self.sum.hex()
+  }
+
+  // Are they the same? In a time that doesn't tell where they differ.
+  fn equals(self, other: Hash) -> Bool {
+    crypto.equal(self.sum, other.sum)
+  }
+}
+
+// The hash that these 32 bytes are. Another length fails with Invalid.
+fn from_bytes(bytes: Bytes) -> Hash! {
+  if bytes.len() != 32 {
+    return Invalid("a BLAKE3 hash has 32 bytes, not {bytes.len()}")
+  }
+  Hash(bytes)
+}
+
+/*
+  The hash that this text writes: 64 hex digits, in small or capital letters.
+  Anything else fails with Invalid. The message doesn't show the text, which may
+  come from a stranger.
+*/
+fn from_hex(text: String) -> Hash! {
+  if text.len() != 64 {
+    return Invalid("a BLAKE3 hash is written with 64 hex digits, not {text.len()} characters")
+  }
+  var out: List[Byte] = []
+  for i in 0..32 {
+    let high = digit(text.byte(i * 2))
+    let low = digit(text.byte(i * 2 + 1))
+    if high < 0 or low < 0 {
+      return Invalid("a BLAKE3 hash is written with the digits 0 to 9 and a to f only")
+    }
+    out.push((high << 4 | low) & 255)
+  }
+  Hash(out.to_bytes())
+}
+
+// What a hex digit is worth, or -1.
+private fn digit(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  let small = c | 32
+  small >= 97 and small <= 102 ? small - 87 : -1
+}
+
+// The hash of these 32 bytes, for the package's own use.
+fn hash_of(sum: Bytes) -> Hash {
+  Hash(sum)
+}

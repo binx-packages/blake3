@@ -1,0 +1,52 @@
+/*
+  output.bx: as many bytes as wanted from one hash.
+*/
+
+import core.one.{ROOT, output}
+
+/*
+  The output of a hash without an end: up to 2^63 - 1 bytes here. The first 32
+  are the hash itself. Any place can be read without what comes before it.
+*/
+#[Sensitive]
+type Output {
+  private node: List[Int]
+  private place: Int = 0
+
+  // The next `count` bytes.
+  var fn read(self, count: Int) -> Bytes {
+    let bytes = self.part(self.place, count)
+    self.place += bytes.len()
+    bytes
+  }
+
+  // `count` bytes from byte `from` on. The place of `read` doesn't change.
+  fn part(self, from: Int, count: Int) -> Bytes {
+    if from < 0 or count < 0 {
+      panic("an output is read from byte 0 on, and 0 bytes or more: not {count} bytes from {from}")
+    }
+    let first = from / 64
+    let blocks = (from % 64 + count + 63) / 64
+    output(self.node, first, blocks).to_bytes().slice(from % 64, from % 64 + count)
+  }
+
+  // Where the next `read` starts, in bytes.
+  fn position(self) -> Int {
+    self.place
+  }
+
+  // The next `read` starts at this byte.
+  var fn seek(self, place: Int) {
+    if place < 0 {
+      panic("an output starts at byte 0: there's nothing at {place}")
+    }
+    self.place = place
+  }
+}
+
+// The output of a node (see core/one.bx), for the package's own use.
+fn output_of(node: List[Int]) -> Output {
+  var root = node
+  root[25] = root[25] | ROOT
+  Output(root)
+}
